@@ -35,7 +35,13 @@ from title_mcp.sources import (
     SourceResult,
     SourceResultStatus,
 )
-from title_mcp.sources.pacer import PacerClientError, credentials_from_headers
+from title_mcp.sources.pacer import (
+    PacerCaseLocatorSourceConnector,
+    PacerClientError,
+    PacerLoginCheck,
+    PacerLoginCheckStatus,
+    credentials_from_headers,
+)
 from title_mcp.sources.release_tracking import SOURCE_ID as RELEASE_TRACKING_SOURCE_ID
 from title_mcp.sources.release_tracking import release_tracking_result
 from title_mcp.vendors import VendorKind
@@ -188,6 +194,236 @@ def register_core_tools(mcp: MCPServer, platform: TitleMCPPlatform) -> None:
                 requested_by=requested_by,
             ),
             credentials=credentials,
+        )
+        return result.model_dump(mode="json")
+
+    def case_locator() -> PacerCaseLocatorSourceConnector:
+        connector = platform.sources.get(PacerCaseLocatorSourceConnector.source_id)
+        if isinstance(connector, PacerCaseLocatorSourceConnector):
+            return connector
+        return PacerCaseLocatorSourceConnector(settings=platform.settings)
+
+    @mcp.tool(
+        title="PACER Sign-in Check",
+        annotations=_read_only_open_world("PACER Sign-in Check"),
+    )
+    async def pacer_login_check(ctx: Context, requested_by: str = "mcp") -> dict[str, Any]:
+        """
+        Check that a PACER account can sign in, without searching anything.
+
+        Signs in once and signs out again. It runs no search: the courts bill searches,
+        by the page, and list no charge for signing in. It makes exactly one attempt and
+        never retries a refused sign-in, because repeated failures can lock an account.
+
+        The account is the caller's own when the request carries X-PACER-Username and
+        X-PACER-Password (with X-PACER-Client-Code, X-PACER-OTP or X-PACER-TOTP-Secret,
+        and X-PACER-Filer, as the account needs); otherwise the server's.
+
+        Returns title_mcp.pacer_login_check: accepted, login_result (the courts' code:
+        "0" accepted, "13" a wrong username, password or one-time passcode), message
+        (the courts' own words), warning (set when the sign-in worked but searches will
+        not, such as a missing client code, or when a refusal needs explaining),
+        needs_one_time_code (a refusal that a missing passcode would explain),
+        environment, and metadata.pacer_account.
+        """
+        await ensure_ready()
+        connector = case_locator()
+        try:
+            credentials = credentials_from_headers(_request_headers(ctx))
+        except PacerClientError as problem:
+            return PacerLoginCheck(
+                status=PacerLoginCheckStatus.REQUIRES_CONFIGURATION,
+                message=str(problem),
+                environment=connector.environment.value,
+                metadata={"sign_in_attempts": 0, "searches_sent": 0},
+            ).model_dump(mode="json")
+        result = await connector.login_check(credentials=credentials)
+        return result.model_dump(mode="json")
+
+    @mcp.tool(
+        title="PACER Party Search",
+        annotations=_read_only_open_world("PACER Party Search"),
+    )
+    async def pacer_party_search(
+        ctx: Context,
+        last_name: str | None = None,
+        first_name: str | None = None,
+        middle_name: str | None = None,
+        generation: str | None = None,
+        business_name: str | None = None,
+        exact_name_match: bool = False,
+        ssn: str | None = None,
+        ssn4: str | None = None,
+        court_type: str = "all",
+        court_ids: list[str] | None = None,
+        case_number: str | None = None,
+        case_id: int | None = None,
+        case_year_from: int | None = None,
+        case_year_to: int | None = None,
+        date_filed_from: str | None = None,
+        date_filed_to: str | None = None,
+        date_closed_from: str | None = None,
+        date_closed_to: str | None = None,
+        date_dismissed_from: str | None = None,
+        date_dismissed_to: str | None = None,
+        date_discharged_from: str | None = None,
+        date_discharged_to: str | None = None,
+        chapters: list[str] | None = None,
+        nature_of_suit: list[str] | None = None,
+        case_types: list[str] | None = None,
+        party_type: str | None = None,
+        roles: list[str] | None = None,
+        page: int = 1,
+        max_fee_cents: int = 10,
+        requested_by: str = "mcp",
+    ) -> dict[str, Any]:
+        """
+        Search the parties to federal cases in the PACER Case Locator, in any court type.
+
+        court_type is all (the default), bankruptcy, civil, criminal, appellate or
+        multidistrict. Give last_name for a person (with first_name, middle_name,
+        generation) or business_name for an organisation; a name is required. Names
+        match from their start unless exact_name_match is true. ssn (an SSN, EIN or
+        TIN) and ssn4 match bankruptcy debtors only. court_ids takes court ids such as
+        ohsb, or regions such as a state (oh) or a circuit (06). Dates are YYYY-MM-DD.
+        chapters and the dismissed and discharged dates need court_type bankruptcy;
+        nature_of_suit needs civil or appellate. roles are court party-role codes such
+        as db (debtor) or dft (defendant).
+
+        Each call returns one page of up to 54 parties and never fetches another. page
+        counts from 1, and more says whether a further page exists. PACER bills each
+        page it returns in production; cost reports billable_pages, fee_cents,
+        environment and billed. The call is refused, before anything is sent, when one
+        page would cost more than max_fee_cents (10 by default: one page).
+
+        The search runs under the server's PACER account, unless the request carries
+        the caller's own in the X-PACER-Username and X-PACER-Password headers: then it
+        runs, and is billed, under that account.
+
+        Returns title_mcp.pacer_party_search records with tax identifiers redacted.
+        """
+        await ensure_ready()
+        try:
+            credentials = credentials_from_headers(_request_headers(ctx))
+        except PacerClientError as problem:
+            return _pacer_account_refused(PacerCaseLocatorSourceConnector.source_id, problem)
+        criteria = {
+            "last_name": last_name,
+            "first_name": first_name,
+            "middle_name": middle_name,
+            "generation": generation,
+            "business_name": business_name,
+            "exact_name_match": exact_name_match,
+            "ssn": ssn,
+            "ssn4": ssn4,
+            "court_type": court_type,
+            "court_ids": court_ids,
+            "case_number": case_number,
+            "case_id": case_id,
+            "case_year_from": case_year_from,
+            "case_year_to": case_year_to,
+            "date_filed_from": date_filed_from,
+            "date_filed_to": date_filed_to,
+            "date_closed_from": date_closed_from,
+            "date_closed_to": date_closed_to,
+            "date_dismissed_from": date_dismissed_from,
+            "date_dismissed_to": date_dismissed_to,
+            "date_discharged_from": date_discharged_from,
+            "date_discharged_to": date_discharged_to,
+            "chapters": chapters,
+            "nature_of_suit": nature_of_suit,
+            "case_types": case_types,
+            "party_type": party_type,
+            "roles": roles,
+            "page": page,
+        }
+        result = await case_locator().party_search(
+            {key: value for key, value in criteria.items() if value is not None},
+            credentials=credentials,
+            max_fee_cents=max_fee_cents,
+        )
+        return result.model_dump(mode="json")
+
+    @mcp.tool(
+        title="PACER Case Search",
+        annotations=_read_only_open_world("PACER Case Search"),
+    )
+    async def pacer_case_search(
+        ctx: Context,
+        case_number: str | None = None,
+        case_title: str | None = None,
+        case_id: int | None = None,
+        court_type: str = "all",
+        court_ids: list[str] | None = None,
+        case_types: list[str] | None = None,
+        date_filed_from: str | None = None,
+        date_filed_to: str | None = None,
+        date_closed_from: str | None = None,
+        date_closed_to: str | None = None,
+        date_dismissed_from: str | None = None,
+        date_dismissed_to: str | None = None,
+        date_discharged_from: str | None = None,
+        date_discharged_to: str | None = None,
+        chapters: list[str] | None = None,
+        nature_of_suit: list[str] | None = None,
+        jpml_number: int | None = None,
+        page: int = 1,
+        max_fee_cents: int = 10,
+        requested_by: str = "mcp",
+    ) -> dict[str, Any]:
+        """
+        Search federal cases in the PACER Case Locator by number, title or id.
+
+        Give a case_number (such as 24-12345, 24-bk-12345 or 1:24-bk-12345), a
+        case_title (matched from its start) or a case_id; one of them is required.
+        court_type is all (the default), bankruptcy, civil, criminal, appellate or
+        multidistrict. court_ids takes court ids such as ohsb, or regions such as a
+        state (oh). case_types are court case-type codes such as bk, cv or cr. Dates
+        are YYYY-MM-DD. chapters and the dismissed and discharged dates need
+        court_type bankruptcy; nature_of_suit needs civil or appellate; jpml_number
+        needs multidistrict.
+
+        Each call returns one page of up to 54 cases and never fetches another. page
+        counts from 1, and more says whether a further page exists. PACER bills each
+        page it returns in production; cost reports billable_pages, fee_cents,
+        environment and billed. The call is refused, before anything is sent, when one
+        page would cost more than max_fee_cents (10 by default: one page).
+
+        The search runs under the server's PACER account, unless the request carries
+        the caller's own in the X-PACER-Username and X-PACER-Password headers: then it
+        runs, and is billed, under that account.
+
+        Returns title_mcp.pacer_case_search records.
+        """
+        await ensure_ready()
+        try:
+            credentials = credentials_from_headers(_request_headers(ctx))
+        except PacerClientError as problem:
+            return _pacer_account_refused(PacerCaseLocatorSourceConnector.source_id, problem)
+        criteria = {
+            "case_number": case_number,
+            "case_title": case_title,
+            "case_id": case_id,
+            "court_type": court_type,
+            "court_ids": court_ids,
+            "case_types": case_types,
+            "date_filed_from": date_filed_from,
+            "date_filed_to": date_filed_to,
+            "date_closed_from": date_closed_from,
+            "date_closed_to": date_closed_to,
+            "date_dismissed_from": date_dismissed_from,
+            "date_dismissed_to": date_dismissed_to,
+            "date_discharged_from": date_discharged_from,
+            "date_discharged_to": date_discharged_to,
+            "chapters": chapters,
+            "nature_of_suit": nature_of_suit,
+            "jpml_number": jpml_number,
+            "page": page,
+        }
+        result = await case_locator().case_search(
+            {key: value for key, value in criteria.items() if value is not None},
+            credentials=credentials,
+            max_fee_cents=max_fee_cents,
         )
         return result.model_dump(mode="json")
 
@@ -997,6 +1233,16 @@ def _municipal_directory(
             ):
                 return connector, jurisdiction
     return None, candidates[0]
+
+
+def _pacer_account_refused(source_id: str, problem: Exception) -> dict[str, Any]:
+    """The answer to a request whose PACER account headers cannot be used."""
+
+    return SourceResult(
+        source_id=source_id,
+        status=SourceResultStatus.REQUIRES_CONFIGURATION,
+        warnings=[str(problem)],
+    ).model_dump(mode="json")
 
 
 def _read_only_open_world(title: str) -> ToolAnnotations:

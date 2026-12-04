@@ -18,6 +18,7 @@ from title_mcp.state.factory import create_repository
 FAKE_ENV = {
     "TITLE_MCP_PACER_USERNAME": "example-user",
     "TITLE_MCP_PACER_PASSWORD": "fake-pacer-password",
+    "TITLE_MCP_PACER_TOTP_SECRET": "FAKEPACERTOTPSECRET234567",
     "TITLE_MCP_SERPAPI_API_KEY": "fake-serpapi-key",
     "TITLE_MCP_ANTHROPIC_API_KEY": "fake-anthropic-key",
     "TITLE_MCP_SMART_PROXY": "proxyuser:fake-proxy-password@proxy.example",
@@ -25,6 +26,7 @@ FAKE_ENV = {
 }
 SECRET_PARTS = [
     "fake-pacer-password",
+    "FAKEPACERTOTPSECRET234567",
     "fake-serpapi-key",
     "fake-anthropic-key",
     "fake-proxy-password",

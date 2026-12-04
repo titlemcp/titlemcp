@@ -80,19 +80,131 @@ Business input:
 Returns `title_mcp.pacer_bankruptcy_search` records with redacted tax identifiers,
 case rows, and a deterministic title-officer review flag.
 
+The answer also carries `cost` (what the page cost), `page` and `more`, as the
+other PACER searches do. It fetches one page and no more.
+
 Configuration:
 
 - `TITLE_MCP_PACER_USERNAME`
 - `TITLE_MCP_PACER_PASSWORD`
 - `TITLE_MCP_PACER_CLIENT_CODE`
+- `TITLE_MCP_PACER_TOTP_SECRET`
+- `TITLE_MCP_PACER_FILER`
 - `TITLE_MCP_PACER_QA_MODE`
 
-Production PACER searches may be billable. Use QA credentials and
-`TITLE_MCP_PACER_QA_MODE=true` for non-billable testing.
+Every production PACER search is billed to the account. Use a QA account and
+`TITLE_MCP_PACER_QA_MODE=true` for testing that is not billed.
 
 A caller can search under its own PACER account by sending `X-PACER-Username` and
-`X-PACER-Password` (and `X-PACER-Client-Code`) with the request; see
-[PACER](CONFIGURATION.md#pacer).
+`X-PACER-Password` (and `X-PACER-Client-Code`, `X-PACER-OTP` or
+`X-PACER-TOTP-Secret`, `X-PACER-Filer`) with the request; see [PACER](PACER.md).
+
+### `pacer_login_check`
+
+Checks that a PACER account can sign in, without searching anything. It signs in
+once, signs out, and reports what the courts answered. It takes no arguments: the
+account is the one in the request's `X-PACER-*` headers, or else the server's.
+
+It runs no search, and the courts' guides list no charge for signing in. It makes
+exactly one attempt and never retries a refused sign-in, because repeated failures
+can lock an account.
+
+Returns `title_mcp.pacer_login_check`:
+
+```json
+{
+  "status": "refused",
+  "accepted": false,
+  "login_result": "13",
+  "message": "Invalid username, password, or one-time passcode.",
+  "warning": "The courts do not say which was wrong: ...",
+  "needs_one_time_code": true,
+  "environment": "production",
+  "metadata": {"pacer_account": "caller", "sign_in_attempts": 1, "searches_sent": 0}
+}
+```
+
+`warning` is also set when a sign-in is accepted but searches will not work, such
+as when the account needs a client code that was not sent. See
+[Signing in](PACER.md#signing-in).
+
+### `pacer_party_search`
+
+Searches the parties to federal cases in the PACER Case Locator, in any court type.
+
+```json
+{
+  "last_name": "Smith",
+  "first_name": "John",
+  "court_type": "civil",
+  "court_ids": ["oh"],
+  "date_filed_from": "2020-01-01"
+}
+```
+
+| Argument | |
+| --- | --- |
+| `last_name`, `first_name`, `middle_name`, `generation` | A person. Names match from their start unless `exact_name_match` is true. |
+| `business_name` | An organisation, instead of `last_name`. One of the two is required. |
+| `ssn`, `ssn4` | An SSN, EIN or TIN, or its last four digits. The courts match these against bankruptcy debtors only, so they are refused for other court types. |
+| `court_type` | `all` (the default), `bankruptcy`, `civil`, `criminal`, `appellate` or `multidistrict`. |
+| `court_ids` | Court ids such as `ohsb`, or regions such as a state (`oh`) or a circuit (`06`). |
+| `case_number`, `case_id`, `case_year_from`, `case_year_to`, `case_types` | Narrow to a case, a span of case years, or court case-type codes such as `bk` or `cv`. |
+| `date_filed_from`/`_to`, `date_closed_from`/`_to` | Date ranges, `YYYY-MM-DD`. |
+| `chapters`, `date_dismissed_from`/`_to`, `date_discharged_from`/`_to` | Bankruptcy only: need `court_type` `bankruptcy`. |
+| `nature_of_suit` | Civil and appellate only. |
+| `party_type`, `roles` | Court-assigned codes, such as the role `db` (debtor). The courts hold no roles for appellate cases, so `roles` is refused there. |
+| `page` | Which page of results, from 1. |
+| `max_fee_cents` | The most this call may cost. 10 by default: one page. |
+
+Returns `title_mcp.pacer_party_search`: up to 54 `parties`, each with its case, and
+tax identifiers redacted. Beside the usual result fields the answer carries:
+
+```json
+{
+  "page": 1,
+  "more": true,
+  "cost": {
+    "billable_pages": 1,
+    "fee_cents": 10,
+    "environment": "production",
+    "billed": true,
+    "estimated": false
+  }
+}
+```
+
+One call fetches one page and never another; `more` says whether a further page
+exists. Every production search is billed, by the page, and nothing in the courts'
+guides exempts one that matches nothing, so a search that names nobody is refused
+before it is sent. See
+[What is billed](PACER.md#what-is-billed).
+
+### `pacer_case_search`
+
+Searches federal cases in the PACER Case Locator by case number, title or id.
+
+```json
+{
+  "case_number": "1:24-bk-12345",
+  "court_ids": ["ohsb"]
+}
+```
+
+| Argument | |
+| --- | --- |
+| `case_number` | Such as `24-12345`, `24-bk-12345` or `1:24-bk-12345` (office:year-type-number). |
+| `case_title` | Matched from its start. |
+| `case_id` | The courts' numeric id for a case. One of these three is required. |
+| `court_type`, `court_ids`, `case_types` | As for `pacer_party_search`. |
+| `date_filed_from`/`_to`, `date_closed_from`/`_to` | Date ranges, `YYYY-MM-DD`. |
+| `chapters`, `date_dismissed_from`/`_to`, `date_discharged_from`/`_to` | Bankruptcy only. |
+| `nature_of_suit` | Civil and appellate only. |
+| `jpml_number` | A multidistrict litigation master case number; needs `court_type` `multidistrict`. |
+| `page`, `max_fee_cents` | As for `pacer_party_search`. |
+
+Returns `title_mcp.pacer_case_search`: up to 54 `cases`, with the same `page`,
+`more` and `cost` as a party search, billed the same way.
 
 ### `ofac_screen_parties`
 

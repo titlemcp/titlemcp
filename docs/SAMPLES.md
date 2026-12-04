@@ -186,6 +186,29 @@ python samples/pacer_ollama/ollama_client.py \
 If credentials are missing, the tool should still be triggered and return
 `requires_configuration`.
 
+## PACER Case Locator
+
+A party in one court type, a case by number, and a sign-in check that searches
+nothing:
+
+```bash
+python samples/pacer_case_locator_ollama/ollama_client.py \
+  --scenario party \
+  --last-name Smith \
+  --court-type civil
+
+python samples/pacer_case_locator_ollama/ollama_client.py \
+  --scenario case \
+  --case-number 24-12345
+
+python samples/pacer_case_locator_ollama/ollama_client.py --scenario login-check
+```
+
+Each should trigger its tool (`pacer_party_search`, `pacer_case_search`,
+`pacer_login_check`) and, if credentials are missing, return
+`requires_configuration`. Use a QA account: production searches are billed. See
+[PACER](PACER.md).
+
 ## OFAC Sanctions Screening
 
 ```bash

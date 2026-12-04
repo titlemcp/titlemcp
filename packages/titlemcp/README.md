@@ -210,6 +210,8 @@ environment:
 TITLE_MCP_PACER_USERNAME=
 TITLE_MCP_PACER_PASSWORD=
 TITLE_MCP_PACER_CLIENT_CODE=
+TITLE_MCP_PACER_TOTP_SECRET=
+TITLE_MCP_PACER_FILER=
 TITLE_MCP_PACER_QA_MODE=false
 TITLE_MCP_PACER_TIMEOUT_SECONDS=30
 ```
@@ -218,6 +220,12 @@ The tool returns a deterministic `title_mcp.pacer_bankruptcy_search` record with
 identifiers, case rows, and a title-officer review flag. It does not use LLM summarization or local
 application caching. Production PACER searches may be billable; use `TITLE_MCP_PACER_QA_MODE=true`
 with QA credentials for non-billable API testing.
+
+`pacer_party_search` and `pacer_case_search` search the Case Locator in every court type, one
+billed page per call, and report what each page cost. `pacer_login_check` signs an account in and
+out without searching. A caller can run any of them under its own PACER account by sending it in
+request headers. See the PACER page in the repository's `docs/` for what is billed, the headers,
+one-time passcodes, the QA environment and what is not covered.
 
 ## Parcel Lookup
 

@@ -13,7 +13,10 @@ from title_mcp.services import DocumentAnalysisService, WorkflowService
 from title_mcp.settings import TitleMCPSettings
 from title_mcp.sources.hoa_serpapi import HoaContactSerpApiSourceConnector
 from title_mcp.sources.ofac.source import OfacScreeningSourceConnector
-from title_mcp.sources.pacer import PacerBankruptcySourceConnector
+from title_mcp.sources.pacer import (
+    PacerBankruptcySourceConnector,
+    PacerCaseLocatorSourceConnector,
+)
 from title_mcp.sources.registry import SourceConnectorRegistry, create_default_source_registry
 from title_mcp.sources.regrid import RegridParcelSourceConnector
 from title_mcp.state import WorkflowRepository, create_repository
@@ -78,6 +81,8 @@ class TitleMCPPlatform:
             self.sources.register(OfacScreeningSourceConnector(settings=settings))
         if sources is None and self.sources.get(PacerBankruptcySourceConnector.source_id) is None:
             self.sources.register(PacerBankruptcySourceConnector(settings=settings))
+        if sources is None and self.sources.get(PacerCaseLocatorSourceConnector.source_id) is None:
+            self.sources.register(PacerCaseLocatorSourceConnector(settings=settings))
         if sources is None and self.sources.get(RegridParcelSourceConnector.source_id) is None:
             self.sources.register(RegridParcelSourceConnector(settings=settings))
         self.vendors = vendors or create_default_vendor_registry(include_entry_points=load_vendors)
