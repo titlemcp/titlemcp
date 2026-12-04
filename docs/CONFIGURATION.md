@@ -78,7 +78,7 @@ TitleMCP only reads its environment, so any of these works:
 - The value is read with `secret_value()` only at the call that sends it to
   the service.
 - Logs name proxy endpoints with the user and password removed, and PACER
-  criteria are logged without SSNs.
+  searches are logged without their criteria.
 - Samples, fixtures and committed configuration hold no real credentials.
   Tests use invented values.
 

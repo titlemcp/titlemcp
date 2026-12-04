@@ -175,10 +175,7 @@ class PacerClient:
         start = time.time()
         query = PacerBankruptcySearchQuery.model_validate(query)
         criteria = build_bankruptcy_party_search_criteria(query)
-        LOGGER.info(
-            "Running PACER bankruptcy search with criteria: %s",
-            redacted_criteria(criteria),
-        )
+        LOGGER.info("Running PACER bankruptcy search.")
         _validate_party_search_criteria(criteria)
         content, pages, cost, had_receipt, raw_page = self._find("parties", criteria, page=1)
         cases = [case_record_from_party(party) for party in content]

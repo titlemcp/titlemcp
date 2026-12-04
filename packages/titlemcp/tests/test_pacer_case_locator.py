@@ -3,8 +3,8 @@ from __future__ import annotations
 import json
 import logging
 import unittest
+import unittest.mock
 from typing import Any
-from unittest import mock
 from urllib.error import HTTPError, URLError
 
 from starlette.testclient import TestClient
@@ -230,7 +230,9 @@ class _Transported(unittest.IsolatedAsyncioTestCase):
     """A test case whose PACER clients all talk to one fake transport."""
 
     def use(self, transport: FakeTransport) -> FakeTransport:
-        patcher = mock.patch("title_mcp.sources.pacer.client.build_opener", return_value=transport)
+        patcher = unittest.mock.patch(
+            "title_mcp.sources.pacer.client.build_opener", return_value=transport
+        )
         patcher.start()
         self.addCleanup(patcher.stop)
         return transport
@@ -406,7 +408,7 @@ class LoginCheckTests(_Transported):
         self.assertEqual(transport.sign_ins[0]["body"]["otpCode"], OTP)
 
         transport = self.use(FakeTransport())
-        with mock.patch("title_mcp.sources.pacer.totp.time.time", return_value=1111111109):
+        with unittest.mock.patch("title_mcp.sources.pacer.totp.time.time", return_value=1111111109):
             answer = await connector.login_check(credentials=caller(totp_secret=TOTP_SECRET))
         self.assertEqual(transport.sign_ins[0]["body"]["otpCode"], "081804")
         self.assertNotIn(TOTP_SECRET, json.dumps(transport.sign_ins[0]["body"]))
@@ -443,7 +445,7 @@ class LoginCheckTests(_Transported):
             pacer_totp_secret=TOTP_SECRET,
             pacer_filer=False,
         )
-        with mock.patch("title_mcp.sources.pacer.totp.time.time", return_value=59):
+        with unittest.mock.patch("title_mcp.sources.pacer.totp.time.time", return_value=59):
             answer = await PacerCaseLocatorSourceConnector(settings=configured).login_check()
 
         sent = transport.sign_ins[0]["body"]
@@ -1140,8 +1142,13 @@ class ClientSessionTests(_Transported):
             criteria={"last_name": "Sampleton", "ssn4": "4321"},
         )
 
-        own = await connector.query(query, credentials=caller())
-        servers = await connector.query(query)
+        with self.assertLogs("title_mcp", level=logging.DEBUG) as logs:
+            own = await connector.query(query, credentials=caller())
+            servers = await connector.query(query)
+
+        # The search is logged without who or what was searched for.
+        self.assertNotIn("Sampleton", "\n".join(logs.output))
+        self.assertNoSecret("\n".join(logs.output))
 
         for result in (own, servers):
             self.assertEqual(result.status, SourceResultStatus.SUCCEEDED)
