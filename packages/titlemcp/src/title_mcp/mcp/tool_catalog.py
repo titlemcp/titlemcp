@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import date
 from typing import Any
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import TypeAdapter, ValidationError
 
@@ -34,9 +35,20 @@ from title_mcp.sources import (
     SourceResult,
     SourceResultStatus,
 )
+from title_mcp.sources.pacer import PacerClientError, credentials_from_headers
 from title_mcp.sources.release_tracking import SOURCE_ID as RELEASE_TRACKING_SOURCE_ID
 from title_mcp.sources.release_tracking import release_tracking_result
 from title_mcp.vendors import VendorKind
+
+
+def _request_headers(ctx: Context) -> Mapping[str, str] | None:
+    """The headers of the request a tool was called in, or ``None`` when it was called
+    with none: over stdio, or directly rather than through a transport."""
+
+    try:
+        return ctx.headers
+    except ValueError:
+        return None
 
 
 def register_core_tools(mcp: MCPServer, platform: TitleMCPPlatform) -> None:
@@ -114,6 +126,7 @@ def register_core_tools(mcp: MCPServer, platform: TitleMCPPlatform) -> None:
         annotations=_read_only_open_world("PACER Bankruptcy Search"),
     )
     async def pacer_bankruptcy_search(
+        ctx: Context,
         last_name: str | None = None,
         ssn: str | None = None,
         ssn4: str | None = None,
@@ -133,11 +146,24 @@ def register_core_tools(mcp: MCPServer, platform: TitleMCPPlatform) -> None:
 
         For business/entity searches, pass business_name; tax_id_type is optional unless
         the caller explicitly knows the identifier type.
+
+        The search runs under the server's PACER account, unless the request carries the
+        caller's own in the X-PACER-Username and X-PACER-Password headers (and
+        X-PACER-Client-Code, if the account uses one): then it runs, and is billed, under
+        that account.
         """
         await ensure_ready()
         connector = platform.sources.get(PacerBankruptcySourceConnector.source_id)
         if connector is None:
             connector = PacerBankruptcySourceConnector(settings=platform.settings)
+        try:
+            credentials = credentials_from_headers(_request_headers(ctx))
+        except PacerClientError as problem:
+            return SourceResult(
+                source_id=PacerBankruptcySourceConnector.source_id,
+                status=SourceResultStatus.REQUIRES_CONFIGURATION,
+                warnings=[str(problem)],
+            ).model_dump(mode="json")
 
         criteria = {
             "last_name": last_name,
@@ -160,7 +186,8 @@ def register_core_tools(mcp: MCPServer, platform: TitleMCPPlatform) -> None:
                 kind=SourceKind.COURT,
                 criteria=criteria,
                 requested_by=requested_by,
-            )
+            ),
+            credentials=credentials,
         )
         return result.model_dump(mode="json")
 

@@ -90,6 +90,10 @@ Configuration:
 Production PACER searches may be billable. Use QA credentials and
 `TITLE_MCP_PACER_QA_MODE=true` for non-billable testing.
 
+A caller can search under its own PACER account by sending `X-PACER-Username` and
+`X-PACER-Password` (and `X-PACER-Client-Code`) with the request; see
+[PACER](CONFIGURATION.md#pacer).
+
 ### `ofac_screen_parties`
 
 Screens people and companies against OFAC's sanctions lists (the PATRIOT/OFAC

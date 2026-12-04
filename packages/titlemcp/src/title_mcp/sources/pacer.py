@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Protocol
@@ -101,6 +102,46 @@ class PacerBankruptcySearchRecord(BaseModel):
     summary: PacerBankruptcySearchSummary
     duration_seconds: float
     source_specific: dict[str, Any] = Field(default_factory=dict)
+
+
+#: Request headers a caller sends to search under its own PACER account.
+PACER_USERNAME_HEADER = "x-pacer-username"
+PACER_PASSWORD_HEADER = "x-pacer-password"
+PACER_CLIENT_CODE_HEADER = "x-pacer-client-code"
+
+
+class PacerCredentials(BaseModel):
+    """A PACER account a caller supplied for one search.
+
+    The search is run and billed under it instead of the server's own account. It is
+    used for that call only: never kept, and never written to a log or a result.
+    """
+
+    username: str
+    password: str = Field(repr=False)
+    client_code: str | None = None
+
+
+def credentials_from_headers(headers: Mapping[str, str] | None) -> PacerCredentials | None:
+    """The PACER account in a request's headers, or ``None`` when it names none.
+
+    A request that gives a username without a password, or a password without a
+    username, is refused: falling back to the server's account would bill the wrong one.
+    """
+
+    if not headers:
+        return None
+    found = {str(key).lower(): str(value).strip() for key, value in headers.items()}
+    username = found.get(PACER_USERNAME_HEADER, "")
+    password = found.get(PACER_PASSWORD_HEADER, "")
+    client_code = found.get(PACER_CLIENT_CODE_HEADER, "")
+    if not username and not password:
+        return None
+    if not username or not password:
+        raise PacerClientError(
+            "A PACER account in the request needs both X-PACER-Username and X-PACER-Password."
+        )
+    return PacerCredentials(username=username, password=password, client_code=client_code or None)
 
 
 class _PacerClientProtocol(Protocol):
@@ -285,16 +326,31 @@ class PacerBankruptcySourceConnector(SourceConnector):
         *,
         settings: TitleMCPSettings | None = None,
         client: _PacerClientProtocol | None = None,
+        client_factory: Callable[[PacerCredentials], Any] | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self._client = client
+        self._client_factory = client_factory
 
     def supports(self, jurisdiction: Jurisdiction, kind: SourceKind | None = None) -> bool:
         kind_matches = kind is None or kind == self.descriptor.kind
         return kind_matches and self.descriptor.jurisdiction_scope.matches(jurisdiction)
 
-    async def query(self, query: SourceQuery) -> SourceResult:
-        client = self._client or self._client_from_settings()
+    async def query(
+        self, query: SourceQuery, *, credentials: PacerCredentials | None = None
+    ) -> SourceResult:
+        """Search PACER, under the caller's own account when ``credentials`` are given.
+
+        A caller's account gets a session of its own for the one search, signed out
+        when it ends; the server's account and its session are not touched.
+        """
+
+        own_session = credentials is not None
+        client = (
+            self._client_for(credentials)
+            if credentials is not None
+            else self._client or self._client_from_settings()
+        )
         if client is None:
             return SourceResult(
                 source_id=self.source_id,
@@ -322,7 +378,11 @@ class PacerBankruptcySourceConnector(SourceConnector):
                 source_id=self.source_id,
                 status=SourceResultStatus.FAILED,
                 warnings=[f"PACER bankruptcy search failed: {exc}"],
+                metadata={"pacer_account": "caller" if own_session else "server"},
             )
+        finally:
+            if own_session:
+                await asyncio.to_thread(_sign_out, client)
 
         return SourceResult(
             source_id=self.source_id,
@@ -345,8 +405,22 @@ class PacerBankruptcySourceConnector(SourceConnector):
                 "canonical_schema": record.schema_name,
                 "canonical_schema_version": record.schema_version,
                 "result_count": record.result_count,
+                "pacer_account": "caller" if own_session else "server",
                 "title_officer_review_required": (record.summary.title_officer_review_required),
             },
+        )
+
+    def _client_for(self, credentials: PacerCredentials) -> Any:
+        """A client signed in as the caller's account, for one search."""
+
+        if self._client_factory is not None:
+            return self._client_factory(credentials)
+        return PacerClient(
+            credentials.username,
+            credentials.password,
+            client_code=credentials.client_code,
+            qa_mode=self.settings.pacer_qa_mode,
+            timeout=self.settings.pacer_timeout_seconds,
         )
 
     def _client_from_settings(self) -> PacerClient | None:
@@ -361,6 +435,15 @@ class PacerBankruptcySourceConnector(SourceConnector):
             timeout=self.settings.pacer_timeout_seconds,
         )
         return self._client
+
+
+def _sign_out(client: Any) -> None:
+    """End a caller's PACER session. A failure to sign out does not fail the search."""
+
+    try:
+        client.logout()
+    except Exception:
+        LOGGER.warning("Could not sign out of a caller's PACER session.")
 
 
 def build_bankruptcy_party_search_criteria(

@@ -188,6 +188,23 @@ TITLE_MCP_PACER_TIMEOUT_SECONDS=30
 Use QA credentials and `TITLE_MCP_PACER_QA_MODE=true` for non-billable testing.
 Production PACER queries may be billable.
 
+A caller can search under its own PACER account instead of the server's, by sending it
+with the request:
+
+| Header | |
+| --- | --- |
+| `X-PACER-Username` | The account's username. |
+| `X-PACER-Password` | Its password. |
+| `X-PACER-Client-Code` | Its client code, if it uses one. |
+
+The search is then run, and billed, under that account. It gets a session of its own,
+signed out when the search ends; the account is used for that one call and is never
+kept, logged or returned. A result's `metadata.pacer_account` says which account
+answered: `caller` or `server`. A request with only one of the username and password is
+refused, not run under the server's account. The headers are read only over an HTTP
+transport, so serve it over TLS. With these headers a server needs no PACER account of
+its own.
+
 ## OFAC
 
 OFAC screening needs no credentials: the lists are public. They are downloaded from
