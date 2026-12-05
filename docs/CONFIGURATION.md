@@ -20,7 +20,8 @@ answers `requires_configuration` with the variable to set.
 
 | Variable | Switches on | Where it comes from |
 | --- | --- | --- |
-| `TITLE_MCP_PACER_USERNAME`, `TITLE_MCP_PACER_PASSWORD` | `pacer_bankruptcy_search` | A PACER account. Searches can be billed to it; see [PACER](#pacer). |
+| `TITLE_MCP_PACER_USERNAME`, `TITLE_MCP_PACER_PASSWORD` | `pacer_bankruptcy_search`, `pacer_party_search`, `pacer_case_search`, `pacer_login_check` | A PACER account. Searches are billed to it; see [PACER](PACER.md). |
+| `TITLE_MCP_PACER_TOTP_SECRET` | Signing in to a PACER account that uses multi-factor authentication | The account's secret key, from PACER's Manage My Account. |
 | `TITLE_MCP_SERPAPI_API_KEY` | `hoa_contact_search` | A SerpAPI account. |
 | `TITLE_MCP_SMART_PROXY` | `parcel_lookup` | A rotating proxy service, as `user:password@host`. See [Parcel Provider](#parcel-provider). |
 | `TITLE_MCP_ANTHROPIC_API_KEY` | Exam extraction, a library service with no MCP tool | An Anthropic API key. |
@@ -77,7 +78,7 @@ TitleMCP only reads its environment, so any of these works:
 - The value is read with `secret_value()` only at the call that sends it to
   the service.
 - Logs name proxy endpoints with the user and password removed, and PACER
-  criteria are logged without SSNs.
+  searches are logged without their criteria.
 - Samples, fixtures and committed configuration hold no real credentials.
   Tests use invented values.
 
@@ -181,12 +182,21 @@ Notes:
 TITLE_MCP_PACER_USERNAME=
 TITLE_MCP_PACER_PASSWORD=
 TITLE_MCP_PACER_CLIENT_CODE=
+TITLE_MCP_PACER_TOTP_SECRET=
+TITLE_MCP_PACER_FILER=
 TITLE_MCP_PACER_QA_MODE=true
 TITLE_MCP_PACER_TIMEOUT_SECONDS=30
 ```
 
-Use QA credentials and `TITLE_MCP_PACER_QA_MODE=true` for non-billable testing.
-Production PACER queries may be billable.
+| Variable | |
+| --- | --- |
+| `TITLE_MCP_PACER_CLIENT_CODE` | The account's client code, if it uses one. |
+| `TITLE_MCP_PACER_TOTP_SECRET` | The base32 secret key of an account enrolled in multi-factor authentication. The one-time passcode is computed from it at each sign-in. |
+| `TITLE_MCP_PACER_FILER` | `false` for an account that is not a filer, to leave the redaction flag out of its sign-in. Unset, the flag is sent. |
+| `TITLE_MCP_PACER_QA_MODE` | `true` sends every PACER request to the courts' QA hosts. |
+
+Use a QA account and `TITLE_MCP_PACER_QA_MODE=true` for testing that is not billed.
+Every production search is billed to the account, one page at a time.
 
 A caller can search under its own PACER account instead of the server's, by sending it
 with the request:
@@ -196,6 +206,9 @@ with the request:
 | `X-PACER-Username` | The account's username. |
 | `X-PACER-Password` | Its password. |
 | `X-PACER-Client-Code` | Its client code, if it uses one. |
+| `X-PACER-OTP` | A current one-time passcode, if it uses multi-factor authentication. |
+| `X-PACER-TOTP-Secret` | Or its secret key, from which the passcode is computed. |
+| `X-PACER-Filer` | `1` for a filer account, `0` for one that is not. |
 
 The search is then run, and billed, under that account. It gets a session of its own,
 signed out when the search ends; the account is used for that one call and is never
@@ -204,6 +217,9 @@ answered: `caller` or `server`. A request with only one of the username and pass
 refused, not run under the server's account. The headers are read only over an HTTP
 transport, so serve it over TLS. With these headers a server needs no PACER account of
 its own.
+
+[PACER](PACER.md) covers what is billed, signing in, one-time passcodes, the QA
+environment and what is not covered.
 
 ## OFAC
 

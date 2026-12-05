@@ -12,6 +12,8 @@ Start here if you are new to the project:
 2. [Tool Reference](TOOLS.md): what tools exist today and what each returns.
 3. [Configuration](CONFIGURATION.md): environment variables for PACER, state
    backends, logging, extension loading, and optional source connectors.
+   [PACER](PACER.md) has its own page: what is billed, whose account is used,
+   signing in, and the QA environment.
 4. [Deploying](DEPLOY.md): one-click deploys to Render, Heroku, Google Cloud
    Run, DigitalOcean and Koyeb, and connecting a client to the deployment.
 5. [Samples](SAMPLES.md): Ollama examples for Franklin County Auditor, HOA
@@ -30,7 +32,9 @@ TitleMCP is built around MCP tools that return predictable domain records:
   sources.
 - `title_mcp.hoa_contact_search` for HOA contact discovery.
 - `title_mcp.parcel_record` for parcel/property data providers.
-- `title_mcp.pacer_bankruptcy_search` for PACER bankruptcy party searches.
+- `title_mcp.pacer_bankruptcy_search` for PACER bankruptcy party searches, and
+  `title_mcp.pacer_party_search` and `title_mcp.pacer_case_search` for the other
+  federal courts.
 - Workflow response models for estoppels, municipal liens, tax certificates,
   document analysis, payoff parsing, release tracking, and review tasks.
 

@@ -67,6 +67,8 @@ class TitleMCPSettings(BaseSettings):
     pacer_username: str | None = None
     pacer_password: SecretStr | None = None
     pacer_client_code: str | None = None
+    pacer_totp_secret: SecretStr | None = None
+    pacer_filer: bool | None = None
     pacer_qa_mode: bool = False
     pacer_timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
 

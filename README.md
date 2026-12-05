@@ -182,6 +182,9 @@ The status is then one of `released`, `released_late`, `awaiting_release`,
 | [`ofac_list_status`](docs/TOOLS.md#ofac_list_status) | Shows which list publication screening is using | — |
 | [`<county>_auditor_search`](docs/TOOLS.md#franklin_county_auditor_search) | Searches an Ohio county auditor by parcel, owner or address | — |
 | [`pacer_bankruptcy_search`](docs/TOOLS.md#pacer_bankruptcy_search) | Searches PACER's bankruptcy party index | A PACER account (PACER bills searches) |
+| [`pacer_party_search`](docs/TOOLS.md#pacer_party_search) | Searches the parties to federal cases in any court type, a page at a time | A PACER account (PACER bills each page) |
+| [`pacer_case_search`](docs/TOOLS.md#pacer_case_search) | Searches federal cases by number, title or id, a page at a time | A PACER account (PACER bills each page) |
+| [`pacer_login_check`](docs/TOOLS.md#pacer_login_check) | Checks that a PACER account can sign in, without searching | A PACER account (not billed; see [PACER](docs/PACER.md)) |
 | [`hoa_contact_search`](docs/TOOLS.md#hoa_contact_search) | Finds an HOA's contacts from the web | A SerpAPI key |
 | [`parcel_lookup`](docs/TOOLS.md#parcel_lookup) | Looks up parcel data by address | A proxy, see [Configuration](docs/CONFIGURATION.md#parcel-provider) |
 

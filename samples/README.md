@@ -74,3 +74,10 @@ it triggers `municipal_lien_directory`.
 
 See [pacer_ollama](pacer_ollama/) for a sample that asks Ollama a natural
 bankruptcy search question and verifies it triggers `pacer_bankruptcy_search`.
+
+## PACER Case Locator with Ollama
+
+See [pacer_case_locator_ollama](pacer_case_locator_ollama/) for a sample that asks
+Ollama about a party or a case in the federal courts, or whether the court records
+account can sign in, and verifies it triggers `pacer_party_search`,
+`pacer_case_search` or `pacer_login_check`.

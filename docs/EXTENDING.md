@@ -23,7 +23,9 @@ records.
 Examples in this codebase:
 
 - Parcel lookup returns `title_mcp.parcel_record`.
-- PACER bankruptcy search returns `title_mcp.pacer_bankruptcy_search`.
+- PACER bankruptcy search returns `title_mcp.pacer_bankruptcy_search`; the party
+  and case searches return `title_mcp.pacer_party_search` and
+  `title_mcp.pacer_case_search`.
 - HOA contact search returns `title_mcp.hoa_contact_search`.
 - Franklin County Auditor returns `title_mcp.property_assessment_record`.
 
