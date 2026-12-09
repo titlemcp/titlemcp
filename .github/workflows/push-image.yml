@@ -1,0 +1,102 @@
+name: Push image
+
+# Builds this repository's Dockerfile once for each commit on main and pushes it
+# to a private Amazon ECR repository, tagged with the full commit SHA.
+#
+# No AWS keys are stored here. The job signs in with GitHub's OIDC token, and the
+# AWS role trusts only this repository's main branch, so pull requests, forks and
+# other branches cannot push. The AWS account ID is kept in the AWS_ACCOUNT_ID
+# repository secret so it is masked in this public repository's logs.
+#
+# Tags are immutable, so a re-run for a commit whose image is already there
+# skips the push instead of failing on it.
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+# One run per commit at a time: two re-runs racing would both find the tag absent.
+concurrency:
+  group: push-image-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-2
+  REPOSITORY: agent-swiftly/titlemcp
+
+jobs:
+  push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      id-token: write # the OIDC token for AWS
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/ecr-push-titlemcp
+          aws-region: ${{ env.AWS_REGION }}
+
+      # The role may not describe images, but it may batch-get them. An absent tag
+      # is not an error there: it comes back as an ImageNotFound failure. Anything
+      # else (a denied call, a wrong repository) stops the run.
+      - name: Look for this commit's image
+        id: existing
+        env:
+          REGISTRY_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+        run: |
+          found=$(aws ecr batch-get-image --registry-id "$REGISTRY_ID" \
+            --repository-name "$REPOSITORY" --image-ids imageTag="$GITHUB_SHA" \
+            --query '{digest: images[0].imageId.imageDigest, failure: failures[0].failureCode}' \
+            --output json)
+          digest=$(jq -r '.digest // empty' <<<"$found")
+          failure=$(jq -r '.failure // empty' <<<"$found")
+          if [ -n "$digest" ]; then
+            echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          elif [ "$failure" != "ImageNotFound" ]; then
+            echo "batch-get-image failed: ${failure:-no image and no failure code}" >&2
+            exit 1
+          fi
+
+      - name: Build and push
+        if: steps.existing.outputs.digest == ''
+        env:
+          REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-2.amazonaws.com
+        run: |
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+          docker build -t "$REGISTRY/$REPOSITORY:$GITHUB_SHA" .
+          docker push "$REGISTRY/$REPOSITORY:$GITHUB_SHA"
+          docker logout "$REGISTRY"
+
+      # The digest as the registry has it, whether pushed now or before. The
+      # summary is public, so it names the tag and digest only.
+      - name: Summary
+        env:
+          REGISTRY_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+          ALREADY_THERE: ${{ steps.existing.outputs.digest }}
+        run: |
+          digest=$(aws ecr batch-get-image --registry-id "$REGISTRY_ID" \
+            --repository-name "$REPOSITORY" --image-ids imageTag="$GITHUB_SHA" \
+            --query 'images[0].imageId.imageDigest' --output text)
+          case "$digest" in sha256:*) ;; *) echo "no digest for $GITHUB_SHA" >&2; exit 1 ;; esac
+          if [ -n "$ALREADY_THERE" ]; then
+            outcome="Already in the registry; nothing pushed."
+          else
+            outcome="Pushed."
+          fi
+          {
+            echo "### $REPOSITORY"
+            echo
+            echo "$outcome"
+            echo
+            echo "| Tag | Digest |"
+            echo "| --- | --- |"
+            echo "| \`$GITHUB_SHA\` | \`$digest\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$GITHUB_SHA $digest"
