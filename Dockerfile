@@ -23,6 +23,12 @@ ARG TITLEMCP_VERSION=
 
 WORKDIR /app
 
+# Every build carries the security fixes Debian has published since the base
+# image was made.
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && rm -rf /var/lib/apt/lists/*
+
 # A system user's home is /nonexistent unless one is given. Caches such as the
 # OFAC sanctions lists are kept under ~/.cache, so the user needs a real one.
 RUN addgroup --system titlemcp \
