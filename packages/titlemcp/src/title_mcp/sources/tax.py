@@ -18,6 +18,7 @@ from title_mcp.domain.tax import (
     TaxParcel,
     TaxSource,
     TaxStatus,
+    balances_by_due_date,
     tax_status,
     total_balance,
 )
@@ -89,6 +90,8 @@ def tax_source_result(
 
     status = tax_status(parcel, today)
     notes = _notes(status, parcel, today)
+    past_due, upcoming = balances_by_due_date(parcel, today)
+    paid_days = [payment.paid_on for payment in parcel.payments if payment.paid_on]
     record = PropertyTaxStatusRecord(
         source=source,
         jurisdiction=jurisdiction,
@@ -100,7 +103,11 @@ def tax_source_result(
         collector=parcel.collector,
         years=parcel.years,
         other_charges=parcel.other_charges,
+        payments=parcel.payments,
         total_balance=total_balance(parcel),
+        past_due_balance=past_due,
+        upcoming_balance=upcoming,
+        last_payment_on=max(paid_days) if paid_days else None,
         notes=notes,
         source_specific=parcel.raw,
     )
@@ -139,6 +146,17 @@ def _notes(status: TaxStatus, parcel: TaxParcel, today: date) -> list[str]:
         )
     elif status is TaxStatus.DUE:
         notes.append("Tax is owed but not yet past due.")
+    elif status is TaxStatus.UNKNOWN and _shows_balances(parcel):
+        notes.append(
+            "The record shows nothing owed, but it can miss bills issued since its date, so it "
+            "isn't read as paid. Confirm with the collector."
+        )
     elif status is TaxStatus.UNKNOWN:
         notes.append("The collector's record shows no balances, so paid or owed can't be told.")
     return notes
+
+
+def _shows_balances(parcel: TaxParcel) -> bool:
+    return any(year.balance is not None for year in parcel.years) or any(
+        charge.balance is not None for charge in parcel.other_charges
+    )

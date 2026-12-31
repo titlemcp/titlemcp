@@ -93,6 +93,15 @@ class TitleMCPSettings(BaseSettings):
     serpapi_api_key: SecretStr | None = None
     serpapi_timeout_seconds: float = Field(default=30.0, ge=1.0, le=120.0)
 
+    #: Read live balances and payments from NYC Finance's Property Tax Public
+    #: Access portal. Off until the City's permission is confirmed; without it
+    #: New York City tax answers come from the quarterly open data snapshot.
+    nyc_dof_portal_enabled: bool = False
+    nyc_dof_portal_timeout_seconds: float = Field(default=30.0, ge=1.0, le=120.0)
+    #: The least time between two requests to the portal.
+    nyc_dof_portal_min_interval_seconds: float = Field(default=1.0, ge=0.0, le=60.0)
+    nyc_open_data_timeout_seconds: float = Field(default=30.0, ge=1.0, le=120.0)
+
     background_worker_concurrency: int = Field(default=4, ge=1, le=64)
     default_human_review_required: bool = True
     jurisdiction_config_path: str | None = None

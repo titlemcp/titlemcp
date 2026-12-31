@@ -235,6 +235,24 @@ TITLE_MCP_OFAC_TIMEOUT_SECONDS=120
 If a refresh fails, the cached copy is used and the result warns when it is more
 than two days old. With no cached copy and no network, screening returns `failed`.
 
+## New York City Property Tax
+
+`titlemcp-us-ny-tax` reads NYC Finance's open data with no setting. Its live
+portal is off until it is switched on:
+
+```env
+TITLE_MCP_NYC_DOF_PORTAL_ENABLED=false
+TITLE_MCP_NYC_DOF_PORTAL_TIMEOUT_SECONDS=30
+TITLE_MCP_NYC_DOF_PORTAL_MIN_INTERVAL_SECONDS=1
+TITLE_MCP_NYC_OPEN_DATA_TIMEOUT_SECONDS=30
+```
+
+Switch the portal on only once NYC Finance has given permission to read it from
+a server. With it off, New York City tax answers come from the quarterly
+Property Charges Balance snapshot, and a lot showing nothing owed is `unknown`
+rather than `paid`. See the package's
+[README](../packages/jurisdictions/us/ny/tax/README.md).
+
 ## SerpAPI
 
 HOA contact lookup uses SerpAPI's Google Search API.

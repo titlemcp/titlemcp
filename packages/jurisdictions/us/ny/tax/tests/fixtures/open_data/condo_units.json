@@ -1,0 +1,38 @@
+[
+ {
+  "condo_base_boro": "1",
+  "condo_number": "9901",
+  "unit_bbl": "1999951001",
+  "unit_block": "99995",
+  "unit_lot": "1001",
+  "unit_designation": "1A",
+  "effective_tax_year": "2024-2025"
+ },
+ {
+  "condo_base_boro": "1",
+  "condo_number": "9901",
+  "unit_bbl": "1999951002",
+  "unit_block": "99995",
+  "unit_lot": "1002",
+  "unit_designation": "1B",
+  "effective_tax_year": "2024-2025"
+ },
+ {
+  "condo_base_boro": "1",
+  "condo_number": "9901",
+  "unit_bbl": "1999951003",
+  "unit_block": "99995",
+  "unit_lot": "1003",
+  "unit_designation": "PH-A",
+  "effective_tax_year": "2024-2025"
+ },
+ {
+  "condo_base_boro": "1",
+  "condo_number": "9901",
+  "unit_bbl": "1999951004",
+  "unit_block": "99995",
+  "unit_lot": "1004",
+  "unit_designation": "GARGE",
+  "effective_tax_year": "2024-2025"
+ }
+]

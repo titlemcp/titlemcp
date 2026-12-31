@@ -64,6 +64,12 @@ See [property_tax_ollama](property_tax_ollama/) for a sample that asks Ollama
 whether a parcel's property taxes are paid and verifies it triggers
 `property_tax_status_search`.
 
+## New York City Property Tax with Ollama
+
+See [nyc_property_tax_ollama](nyc_property_tax_ollama/) for a sample that asks
+Ollama what's owed on a New York City property's taxes by its address and
+verifies it triggers `nyc_property_tax_search`.
+
 ## Municipal Lien Directory with Ollama
 
 See [municipal_lien_directory_ollama](municipal_lien_directory_ollama/) for a

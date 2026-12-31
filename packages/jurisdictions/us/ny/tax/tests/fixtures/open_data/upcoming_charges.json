@@ -1,0 +1,44 @@
+[
+ {
+  "rectype": "1",
+  "parid": "2999920034",
+  "code": "CHG",
+  "due_date": "2027-01-01T00:00:00.000",
+  "taxyear": "2027",
+  "cycle": "3Q",
+  "sum_liab": "669.77",
+  "sum_coll": "0",
+  "sum_int": "0.00",
+  "sum_dsc": "0.00",
+  "sum_bal": "669.77",
+  "extractdt": "2026-11-15T00:00:00.000"
+ },
+ {
+  "rectype": "1",
+  "parid": "2999920034",
+  "code": "CHG",
+  "due_date": "2027-04-01T00:00:00.000",
+  "taxyear": "2027",
+  "cycle": "4Q",
+  "sum_liab": "669.77",
+  "sum_coll": "0",
+  "sum_int": "0.00",
+  "sum_dsc": "2.27",
+  "sum_bal": "669.77",
+  "extractdt": "2026-11-15T00:00:00.000"
+ },
+ {
+  "rectype": "1",
+  "parid": "2999920034",
+  "code": "CHG",
+  "due_date": "2026-10-01T00:00:00.000",
+  "taxyear": "2027",
+  "cycle": "2Q",
+  "sum_liab": "669.77",
+  "sum_coll": "669.77",
+  "sum_int": "0.00",
+  "sum_dsc": "0",
+  "sum_bal": "0.00",
+  "extractdt": "2026-11-15T00:00:00.000"
+ }
+]

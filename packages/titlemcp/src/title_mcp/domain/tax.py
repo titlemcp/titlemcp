@@ -43,6 +43,12 @@ class TaxInstallment(BaseModel):
     due_on: date | None = None
     billed: Decimal | None = None
     paid: Decimal | None = None
+    #: Interest charged on the installment, where the collector shows it apart.
+    interest: Decimal | None = None
+    #: Penalties and fees charged on the installment, where the collector shows them apart.
+    fees: Decimal | None = None
+    #: An early-payment discount taken off the installment.
+    discount: Decimal | None = None
     balance: Decimal | None = None
 
 
@@ -70,9 +76,31 @@ class TaxCharge(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     label: str
+    due_on: date | None = None
     billed: Decimal | None = None
     paid: Decimal | None = None
+    interest: Decimal | None = None
+    fees: Decimal | None = None
     balance: Decimal | None = None
+
+
+class TaxPayment(BaseModel):
+    """One payment the collector shows on the parcel's account."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    #: The day the payment was made.
+    paid_on: date | None = None
+    #: The day the collector credits it to, which can be a later due date.
+    credited_on: date | None = None
+    #: The amount paid, as a positive number.
+    amount: Decimal
+    #: What it paid, in the collector's words, such as a tax or a charge's name.
+    applies_to: str | None = None
+    tax_year: int | None = Field(default=None, ge=1900, le=2200)
+    period: str | None = None
+    #: The collector's payment number.
+    reference: str | None = None
 
 
 class PropertyTaxQuery(BaseModel):
@@ -95,8 +123,14 @@ class TaxParcel(BaseModel):
     #: Newest first.
     years: list[TaxYear] = Field(default_factory=list)
     other_charges: list[TaxCharge] = Field(default_factory=list)
+    #: Newest first.
+    payments: list[TaxPayment] = Field(default_factory=list)
     #: When the collector's data was extracted, where it says.
     data_as_of: date | None = None
+    #: Whether balances of zero here mean nothing is owed. A snapshot that can
+    #: miss bills issued after its date can't say so, and then nothing owed is
+    #: reported as unknown rather than paid.
+    confirms_nothing_owed: bool = True
     #: What the collector's record says that the amounts don't, such as a lien.
     notes: list[str] = Field(default_factory=list)
     raw: dict[str, Any] = Field(default_factory=dict)
@@ -132,8 +166,16 @@ class PropertyTaxStatusRecord(BaseModel):
     collector: str | None = None
     years: list[TaxYear] = Field(default_factory=list)
     other_charges: list[TaxCharge] = Field(default_factory=list)
-    #: Everything still owed across the years and charges shown.
+    payments: list[TaxPayment] = Field(default_factory=list)
+    #: Everything still owed across the years and charges shown. None when it
+    #: can't be told, which is never reported as zero.
     total_balance: Decimal | None = None
+    #: What is owed after its due date, and what is owed but not yet due, where
+    #: every amount owed has a due date.
+    past_due_balance: Decimal | None = None
+    upcoming_balance: Decimal | None = None
+    #: The day of the newest payment shown.
+    last_payment_on: date | None = None
     notes: list[str] = Field(default_factory=list)
     requires_human_review: bool = True
     source_specific: dict[str, Any] = Field(default_factory=dict)
@@ -149,7 +191,9 @@ def tax_status(parcel: TaxParcel, today: date) -> TaxStatus:
     if not known:
         return TaxStatus.UNKNOWN
     if not owed_years and not owed_charges:
-        return TaxStatus.PAID
+        return TaxStatus.PAID if parcel.confirms_nothing_owed else TaxStatus.UNKNOWN
+    if any(charge.due_on is not None and charge.due_on < today for charge in owed_charges):
+        return TaxStatus.PAST_DUE
     latest = max(year.tax_year for year in parcel.years) if parcel.years else None
     for year in owed_years:
         if latest is not None and year.tax_year < latest:
@@ -170,4 +214,39 @@ def total_balance(parcel: TaxParcel) -> Decimal | None:
     balances = [year.balance for year in parcel.years if year.balance is not None] + [
         charge.balance for charge in parcel.other_charges if charge.balance is not None
     ]
-    return sum(balances, Decimal(0)) if balances else None
+    if not balances:
+        return None
+    total = sum(balances, Decimal(0))
+    if total == 0 and not parcel.confirms_nothing_owed:
+        return None
+    return total
+
+
+def balances_by_due_date(parcel: TaxParcel, today: date) -> tuple[Decimal | None, Decimal | None]:
+    """What is owed past its due date, and what is owed but not yet due.
+
+    Both are None unless every amount owed has a due date: a year's balance
+    with no installments can't be placed on either side.
+    """
+    owed: list[tuple[date | None, Decimal]] = []
+    for year in parcel.years:
+        if (year.balance or 0) <= 0:
+            continue
+        dated = [i for i in year.installments if (i.balance or 0) > 0]
+        if dated and sum((i.balance or Decimal(0)) for i in dated) == year.balance:
+            owed.extend((i.due_on, i.balance or Decimal(0)) for i in dated)
+        else:
+            owed.append((None, year.balance or Decimal(0)))
+    owed.extend(
+        (charge.due_on, charge.balance or Decimal(0))
+        for charge in parcel.other_charges
+        if (charge.balance or 0) > 0
+    )
+    if not owed:
+        nothing = total_balance(parcel)
+        return (nothing, nothing) if nothing is not None else (None, None)
+    if any(due_on is None for due_on, _ in owed):
+        return None, None
+    past_due = sum((amount for due_on, amount in owed if due_on and due_on < today), Decimal(0))
+    upcoming = sum((amount for due_on, amount in owed if due_on and due_on >= today), Decimal(0))
+    return past_due, upcoming
