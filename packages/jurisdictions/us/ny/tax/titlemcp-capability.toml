@@ -1,0 +1,30 @@
+[capability]
+capability_id = "us-ny-tax"
+package_name = "titlemcp-us-ny-tax"
+version = "0.1.0"
+
+[jurisdiction]
+country = "US"
+state = "NY"
+
+[workflows.tax_certificate]
+status = "ready"
+adapter = "implemented"
+source_connector = "implemented"
+human_review_required = true
+
+[readiness]
+docs = true
+unit_tests = true
+# Portal fixtures are rebuilt from real pages with every identifier invented and
+# amounts rescaled; open data and GeoSearch fixtures are invented in their shapes.
+fixtures = true
+# Checked by hand against a 30-lot sample; no live test is in the default suite.
+integration_tests = true
+no_live_credentials = true
+pypi_metadata = true
+# Set by the maintainer who reviews the package.
+reviewer_approved = false
+
+[release]
+publish = false

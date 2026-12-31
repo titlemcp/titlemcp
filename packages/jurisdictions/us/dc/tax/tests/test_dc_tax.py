@@ -14,7 +14,13 @@ from titlemcp_us_dc_tax.manifest import capability_manifest
 from titlemcp_us_dc_tax.mapping import ssl_candidates, tax_parcel
 
 from title_mcp.domain.models import Jurisdiction, OrderRef, WorkflowKind, WorkflowRequest
-from title_mcp.domain.tax import PropertyTaxQuery, TaxStatus, tax_status
+from title_mcp.domain.tax import (
+    PropertyTaxQuery,
+    TaxStatus,
+    balances_by_due_date,
+    tax_status,
+    total_balance,
+)
 from title_mcp.sources import PropertyTaxSource, SourceKind, SourceQuery, SourceResultStatus
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
@@ -117,11 +123,31 @@ class MappingTests(unittest.TestCase):
             ("Business improvement district", Decimal("150.00"), Decimal("0.00")),
         )
 
+    def test_status_total_and_due_date_split_of_each_sample(self) -> None:
+        expected = (
+            (OWED, ("past_due", "1400.00", None, None)),
+            (PAID, ("paid", "0.00", "0.00", "0.00")),
+            (SOLD, ("past_due", "600.00", None, None)),
+        )
+        for sample, (status, total, past_due, upcoming) in expected:
+            parcel = tax_parcel(sample, data_as_of=None)
+            with self.subTest(parcel=parcel.parcel_id):
+                self.assertEqual(tax_status(parcel, AFTER_SECOND_HALF), status)
+                self.assertEqual(_text(total_balance(parcel)), total)
+                self.assertEqual(
+                    tuple(_text(part) for part in balances_by_due_date(parcel, AFTER_SECOND_HALF)),
+                    (past_due, upcoming),
+                )
+
     def test_years_sold_at_tax_sale_are_flagged(self) -> None:
         parcel = tax_parcel(SOLD, data_as_of=None)
 
         flags = {year.tax_year: year.tax_sale for year in parcel.years}
         self.assertEqual(flags, {2026: None, 2025: True, 2024: True})
+
+
+def _text(amount: Decimal | None) -> str | None:
+    return None if amount is None else f"{amount:.2f}"
 
 
 class _FakeExtract:

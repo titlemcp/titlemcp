@@ -20,7 +20,13 @@ from titlemcp_us_tn_tax.manifest import capability_manifest
 from titlemcp_us_tn_tax.mapping import tax_parcel
 
 from title_mcp.domain.models import Jurisdiction, OrderRef, WorkflowKind, WorkflowRequest
-from title_mcp.domain.tax import PropertyTaxQuery, TaxStatus, tax_status
+from title_mcp.domain.tax import (
+    PropertyTaxQuery,
+    TaxStatus,
+    balances_by_due_date,
+    tax_status,
+    total_balance,
+)
 from title_mcp.sources import PropertyTaxSource, SourceKind, SourceQuery, SourceResultStatus
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
@@ -136,11 +142,32 @@ class MappingTests(unittest.TestCase):
         self.assertIs(tax_status(parcel, TODAY), TaxStatus.UNKNOWN)
         self.assertIn("balances disagree", " ".join(parcel.notes))
 
+    def test_status_total_and_due_date_split_of_each_sample(self) -> None:
+        expected = (
+            (CURRENT, ("due", "1100.00", "0.00", "1100.00")),
+            (DELINQUENT, ("past_due", "2220.00", "1120.00", "1100.00")),
+            (DISAGREES, ("unknown", None, None, None)),
+            (OTHER_GROUP, ("unknown", None, None, None)),
+        )
+        for sample, (status, total, past_due, upcoming) in expected:
+            parcel = tax_parcel(PARCELS[sample])
+            with self.subTest(parcel=parcel.parcel_id):
+                self.assertEqual(tax_status(parcel, TODAY), status)
+                self.assertEqual(_text(total_balance(parcel)), total)
+                self.assertEqual(
+                    tuple(_text(part) for part in balances_by_due_date(parcel, TODAY)),
+                    (past_due, upcoming),
+                )
+
     def test_bills_in_a_group_it_does_not_read_leave_the_parcel_unknown(self) -> None:
         parcel = tax_parcel(PARCELS[OTHER_GROUP])
 
         self.assertIs(tax_status(parcel, TODAY), TaxStatus.UNKNOWN)
         self.assertTrue(all(year.balance is None for year in parcel.years))
+
+
+def _text(amount: Decimal | None) -> str | None:
+    return None if amount is None else f"{amount:.2f}"
 
 
 def _key(parcel_id: str) -> str:

@@ -93,6 +93,37 @@ class TitleMCPSettings(BaseSettings):
     serpapi_api_key: SecretStr | None = None
     serpapi_timeout_seconds: float = Field(default=30.0, ge=1.0, le=120.0)
 
+    #: Where alerts about failing sources are posted, as {"text": ...}: a Slack
+    #: incoming webhook or one like it. Without it alerts are only logged.
+    alert_webhook_url: SecretStr | None = None
+    #: The least time between two messages about the same problem.
+    alert_repeat_minutes: float = Field(default=60.0, ge=1.0, le=1440.0)
+    #: How long warnings are gathered before they are sent together.
+    alert_digest_minutes: float = Field(default=15.0, ge=1.0, le=1440.0)
+    #: Warn when this share of the last lookups (the window) was partial or
+    #: unknown, once there have been at least the minimum.
+    alert_unsure_rate: float = Field(default=0.5, gt=0.0, le=1.0)
+    alert_unsure_window: int = Field(default=50, ge=5, le=1000)
+    alert_unsure_minimum: int = Field(default=20, ge=5, le=1000)
+
+    #: Read live balances and payments from NYC Finance's Property Tax Public
+    #: Access portal. Set it to false to stop all requests to the portal; New York
+    #: City tax answers then come from the quarterly open data snapshot.
+    nyc_dof_portal_enabled: bool = True
+    nyc_dof_portal_timeout_seconds: float = Field(default=30.0, ge=1.0, le=120.0)
+    #: The least time between two requests to the portal.
+    nyc_dof_portal_min_interval_seconds: float = Field(default=1.0, ge=1.0, le=60.0)
+    #: Failures in a row before requests to the portal stop, and for how long.
+    nyc_dof_portal_failure_threshold: int = Field(default=5, ge=1, le=100)
+    nyc_dof_portal_cooldown_seconds: float = Field(default=300.0, ge=30.0, le=86400.0)
+    #: How long requests stop after a CAPTCHA, an access denial or a block page.
+    nyc_dof_portal_block_cooldown_seconds: float = Field(default=3600.0, ge=300.0, le=86400.0)
+    #: How long a lot's live reading is reused instead of asking again.
+    nyc_dof_portal_reuse_seconds: float = Field(default=600.0, ge=0.0, le=3600.0)
+    #: An open data snapshot older than this is reported as stale.
+    nyc_snapshot_stale_days: int = Field(default=120, ge=1, le=1000)
+    nyc_open_data_timeout_seconds: float = Field(default=30.0, ge=1.0, le=120.0)
+
     background_worker_concurrency: int = Field(default=4, ge=1, le=64)
     default_human_review_required: bool = True
     jurisdiction_config_path: str | None = None

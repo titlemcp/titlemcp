@@ -22,6 +22,7 @@ FAKE_ENV = {
     "TITLE_MCP_SERPAPI_API_KEY": "fake-serpapi-key",
     "TITLE_MCP_ANTHROPIC_API_KEY": "fake-anthropic-key",
     "TITLE_MCP_SMART_PROXY": "proxyuser:fake-proxy-password@proxy.example",
+    "TITLE_MCP_ALERT_WEBHOOK_URL": "https://hooks.example/fake-webhook-path",
     "TITLE_MCP_POSTGRES_DSN": "postgresql://dbuser:fake-db-password@db.example/title_mcp",
 }
 SECRET_PARTS = [
@@ -31,6 +32,7 @@ SECRET_PARTS = [
     "fake-anthropic-key",
     "fake-proxy-password",
     "fake-db-password",
+    "fake-webhook-path",
 ]
 
 
@@ -62,6 +64,7 @@ class SettingsSecretTests(unittest.TestCase):
                 "hoa_contact_search": True,
                 "pacer_bankruptcy_search": True,
                 "aws_textract": False,
+                "source_alerts": True,
             },
         )
 

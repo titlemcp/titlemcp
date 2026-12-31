@@ -1,0 +1,27 @@
+{
+ "condo_billing": [
+  {
+   "bbl": "1999957501.00000000",
+   "bldgclass": "RM",
+   "condono": "9901",
+   "unitsres": "3",
+   "address": "400 FICTION PLAZA"
+  }
+ ],
+ "cooperative": [
+  {
+   "bbl": "2999960001.00000000",
+   "bldgclass": "D4",
+   "unitsres": "40",
+   "address": "500 INVENTED BOULEVARD"
+  }
+ ],
+ "rental": [
+  {
+   "bbl": "3999970001.00000000",
+   "bldgclass": "C1",
+   "unitsres": "12",
+   "address": "600 NOTREAL STREET"
+  }
+ ]
+}

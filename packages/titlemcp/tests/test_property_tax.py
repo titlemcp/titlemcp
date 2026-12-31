@@ -14,8 +14,10 @@ from title_mcp.domain.tax import (
     TaxCharge,
     TaxInstallment,
     TaxParcel,
+    TaxPayment,
     TaxStatus,
     TaxYear,
+    balances_by_due_date,
     tax_status,
     total_balance,
 )
@@ -121,6 +123,103 @@ class TaxStatusTests(unittest.TestCase):
         self.assertIsNone(total_balance(parcel))
 
 
+class UnconfirmedZeroTests(unittest.TestCase):
+    """A source that can miss later bills says nothing owed is unknown, not paid."""
+
+    def test_nothing_owed_from_a_snapshot_is_unknown_with_no_total(self) -> None:
+        parcel = _parcel(_year(2026), confirms_nothing_owed=False)
+
+        self.assertIs(tax_status(parcel, TODAY), TaxStatus.UNKNOWN)
+        self.assertIsNone(total_balance(parcel))
+        self.assertEqual(balances_by_due_date(parcel, TODAY), (None, None))
+
+    def test_an_amount_owed_from_a_snapshot_is_still_reported(self) -> None:
+        parcel = _parcel(_year(2026, paid="0.00", balance="1000.00"), confirms_nothing_owed=False)
+
+        self.assertIs(tax_status(parcel, TODAY), TaxStatus.DUE)
+        self.assertEqual(total_balance(parcel), Decimal("1000.00"))
+
+    def test_one_unknown_balance_leaves_no_total_and_is_never_paid(self) -> None:
+        unknown_year = _year(2025).model_copy(update={"balance": None})
+        for parcel in (
+            _parcel(_year(2026), unknown_year, confirms_nothing_owed=True),
+            _parcel(
+                _year(2026),
+                other_charges=[TaxCharge(label="Sidewalk")],
+                confirms_nothing_owed=True,
+            ),
+        ):
+            self.assertIs(tax_status(parcel, TODAY), TaxStatus.UNKNOWN)
+            self.assertIsNone(total_balance(parcel))
+            self.assertEqual(balances_by_due_date(parcel, TODAY), (None, None))
+
+    def test_what_is_known_to_be_owed_counts_beside_an_unknown_balance(self) -> None:
+        late = TaxInstallment(label="1", due_on=date(2026, 7, 1), balance=Decimal("50.00"))
+        year = _year(2026).model_copy(
+            update={"balance": None, "installments": [late, TaxInstallment(label="2")]}
+        )
+
+        self.assertIs(tax_status(_parcel(year), TODAY), TaxStatus.PAST_DUE)
+        self.assertIsNone(total_balance(_parcel(year)))
+
+    def test_a_credit_does_not_cancel_what_another_line_owes(self) -> None:
+        parcel = _parcel(
+            _year(2026, balance="100.00"),
+            other_charges=[TaxCharge(label="Credit", balance=Decimal("-100.00"))],
+            confirms_nothing_owed=True,
+        )
+
+        self.assertIs(tax_status(parcel, TODAY), TaxStatus.DUE)
+        self.assertIsNone(total_balance(parcel))
+
+    def test_a_confirmed_zero_is_paid(self) -> None:
+        parcel = _parcel(_year(2026))
+
+        self.assertIs(tax_status(parcel, TODAY), TaxStatus.PAID)
+        self.assertEqual(balances_by_due_date(parcel, TODAY), (Decimal("0.00"), Decimal("0.00")))
+
+
+class DueDateSplitTests(unittest.TestCase):
+    def test_owed_installments_are_split_by_their_due_dates(self) -> None:
+        parcel = _parcel(
+            TaxYear(
+                tax_year=2026,
+                balance=Decimal("1250.00"),
+                installments=[
+                    TaxInstallment(
+                        due_on=date(2026, 7, 1),
+                        balance=Decimal("500.00"),
+                        interest=Decimal("25.00"),
+                    ),
+                    TaxInstallment(due_on=date(2027, 1, 1), balance=Decimal("725.00")),
+                    TaxInstallment(due_on=date(2026, 1, 1), balance=Decimal("25.00")),
+                ],
+            ),
+            other_charges=[
+                TaxCharge(label="Inspection", due_on=date(2026, 4, 1), balance=Decimal("40.00"))
+            ],
+        )
+
+        self.assertEqual(
+            balances_by_due_date(parcel, TODAY), (Decimal("565.00"), Decimal("725.00"))
+        )
+
+    def test_a_balance_without_a_due_date_cant_be_split(self) -> None:
+        parcel = _parcel(_year(2026, paid="0.00", balance="1000.00"))
+
+        self.assertEqual(balances_by_due_date(parcel, TODAY), (None, None))
+
+    def test_a_charge_owed_after_its_due_date_is_past_due(self) -> None:
+        parcel = _parcel(
+            _year(2026),
+            other_charges=[
+                TaxCharge(label="Inspection", due_on=date(2026, 4, 1), balance=Decimal("40.00"))
+            ],
+        )
+
+        self.assertIs(tax_status(parcel, TODAY), TaxStatus.PAST_DUE)
+
+
 class QueryTests(unittest.TestCase):
     def test_a_parcel_number_is_required(self) -> None:
         with self.assertRaises(ValidationError):
@@ -161,6 +260,44 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(record["source"]["refreshed"], "weekdays")
         self.assertEqual(record["years"][0]["tax_year"], 2026)
         self.assertEqual(result.citations[0].uri, "https://tax.sample.example")
+
+    def test_payments_and_the_due_date_split_are_in_the_record(self) -> None:
+        parcel = _parcel(
+            TaxYear(
+                tax_year=2026,
+                balance=Decimal("500.00"),
+                installments=[
+                    TaxInstallment(due_on=date(2026, 7, 1), balance=Decimal("0.00")),
+                    TaxInstallment(due_on=date(2027, 1, 1), balance=Decimal("500.00")),
+                ],
+            ),
+            payments=[
+                TaxPayment(
+                    paid_on=date(2026, 6, 20),
+                    credited_on=date(2026, 7, 1),
+                    amount=Decimal("500.00"),
+                ),
+                TaxPayment(paid_on=date(2025, 12, 20), amount=Decimal("480.00")),
+            ],
+            data_as_of=date(2026, 10, 9),
+        )
+
+        [record] = self._result(parcel).records
+
+        self.assertEqual(record["past_due_balance"], "0")
+        self.assertEqual(record["upcoming_balance"], "500.00")
+        self.assertEqual(record["last_payment_on"], "2026-06-20")
+        self.assertEqual(len(record["payments"]), 2)
+
+    def test_an_unconfirmed_zero_says_why_it_isnt_paid(self) -> None:
+        result = self._result(
+            _parcel(_year(2026), confirms_nothing_owed=False, data_as_of=date(2026, 10, 9))
+        )
+
+        record = result.records[0]
+        self.assertEqual(record["status"], "unknown")
+        self.assertIsNone(record["total_balance"])
+        self.assertIn("isn't read as paid", " ".join(result.warnings))
 
     def test_old_data_is_called_out(self) -> None:
         result = self._result(_parcel(_year(2026), data_as_of=date(2026, 8, 15)))
