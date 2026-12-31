@@ -8,7 +8,8 @@ Richmond (Staten Island) counties.
 It answers two tools:
 
 - `property_tax_status_search`, the core tool, with the lot's BBL as the parcel;
-- `nyc_property_tax_search`, this package's tool, from a street address (or a BBL).
+- `nyc_property_tax_search`, this package's tool, from the order's lot (borough,
+  block and lot) or BBL, its street address, or both.
 
 Both return a `title_mcp.property_tax_status` record. Water and sewer are billed
 by the Department of Environmental Protection and are not included.
@@ -32,9 +33,40 @@ TitleMCP in its user agent, makes one request at a time with a pause between
 them (`TITLE_MCP_NYC_DOF_PORTAL_MIN_INTERVAL_SECONDS`, one second by default), and
 stops at the first challenge, block or refusal instead of working around it.
 
+## The order's lot first
+
+Title orders usually carry the tax lot. In a sample of 30 New York City orders
+from one title agency's SoftPro, 29 had the block and lot and all 30 the county.
+Sections, parcel and tax map fields were empty, and none held a 10-digit BBL.
+So a lot the order gives is used first, and GeoSearch only when needed:
+
+- **The lot text as written.** The tool takes the borough, `block` and `lot` as
+  the order has them. A lot followed by the lots it was made from, such as
+  `12 (FKA Old Lots 7, 8)`, reads as lot 12. Two lots, or a lot it is "now known
+  as", are refused, so each lot is looked up on its own.
+- **It must be current.** The lot must be in PLUTO, be a condominium unit's own
+  lot, or have been billed for the snapshot's fiscal year. A retired lot (merged
+  or split away) can show nothing owed, so it is never read. With the order's
+  address, the address's lot is read instead, with a warning naming both lots
+  (`lot_source: address`). Without an address the answer is `lot_not_current`.
+  One of the 30 orders had such a lot; its bills had stopped the spring before.
+- **It must agree with the address.** PLUTO's address for the lot is compared
+  first, at no extra cost. GeoSearch is asked only when that differs, since
+  PLUTO keeps one address a lot, or when the lot has no PLUTO address (a
+  condominium unit). If GeoSearch puts the address on another lot, the answer
+  is `ambiguous` with both lots, and neither is read.
+- **Condominiums.** A unit's own lot is used as given. A billing lot with the
+  unit is matched to the unit's lot; without the unit, it is `needs_unit`.
+
+`metadata.lot_source` and the resolution record's `lot_source` and `given_bbl`
+say which lot was read and where it came from. On the 30 orders, 28 read the
+order's lot, 1 the address's lot in place of a retired one, and 1 (no lot on
+the order) the address's. All 30 matched the lot checked by hand, and GeoSearch
+was needed for 6.
+
 ## From an address to a lot
 
-GeoSearch answers every address with its nearest guess, always at the same
+With no lot on the order, GeoSearch finds it. GeoSearch answers every address with its nearest guess, always at the same
 confidence, so the connector takes a lot only when GeoSearch has **exactly** the
 house number, the same street and the same borough:
 

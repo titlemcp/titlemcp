@@ -9,6 +9,10 @@ Two sources, used together:
   is set, which it isn't by default: using the portal this way needs the City's
   permission.
 
+A lot the order gives is used first, once the resolver has checked it is current
+and, with an address, that the address agrees; GeoSearch finds the lot only
+when the order gives none or its lot isn't current.
+
 With the portal off, answers come from the snapshot alone. They carry its date,
 and a lot showing nothing owed is ``unknown``, never ``paid``: a bill issued
 since the snapshot wouldn't be in it.
@@ -51,7 +55,12 @@ from titlemcp_us_ny_tax.portal import (
     PortalClient,
     PortalError,
 )
-from titlemcp_us_ny_tax.resolver import AddressResolver, ParcelResolution, ResolutionOutcome
+from titlemcp_us_ny_tax.resolver import (
+    AddressResolver,
+    LotSource,
+    ParcelResolution,
+    ResolutionOutcome,
+)
 
 LOGGER = logging.getLogger("titlemcp_us_ny_tax")
 SOURCE_ID = "us-ny-nyc-dof-tax"
@@ -119,17 +128,32 @@ class NewYorkCityTaxConnector:
         criteria = query.criteria or {}
         address = str(criteria.get("address") or "").strip()
         parcel_id = str(criteria.get("parcel_id") or criteria.get("bbl") or "").strip()
+        unit = criteria.get("unit")
         if address and not parcel_id:
             return await self.find_tax_status_by_address(
-                query.jurisdiction, address=address, unit=criteria.get("unit")
+                query.jurisdiction, address=address, unit=unit
             )
         if not parcel_id:
             return _needs("A BBL (parcel_id) or an address is required.")
-        return await self.find_tax_status(query.jurisdiction, PropertyTaxQuery(parcel_id=parcel_id))
+        return await self.find_tax_status(
+            query.jurisdiction,
+            PropertyTaxQuery(parcel_id=parcel_id),
+            address=address or None,
+            unit=unit,
+        )
 
     async def find_tax_status(
-        self, jurisdiction: Jurisdiction, query: PropertyTaxQuery
+        self,
+        jurisdiction: Jurisdiction,
+        query: PropertyTaxQuery,
+        *,
+        address: str | None = None,
+        unit: str | None = None,
     ) -> SourceResult:
+        """Read a lot given by its BBL, such as the order's, once it is checked.
+
+        With the order's address, the address is compared with the lot, and is used
+        to find the current lot when the one given has been retired."""
         bbl = parse_bbl(query.parcel_id)
         if bbl is None:
             return _needs(
@@ -142,15 +166,10 @@ class NewYorkCityTaxConnector:
                 f"The BBL is in {bbl.borough.label}, but the county asked about is "
                 f"{borough.county}. Check the borough."
             )
-        notes: list[str] = []
-        if bbl.is_condo_billing_lot:
-            notes.append(
-                "This is a condominium's billing lot. Its charges are the building's, not any "
-                "unit's; each unit is taxed on its own lot."
-            )
-        return await self._read(
-            jurisdiction, query, bbl, notes, building_level=bbl.is_condo_billing_lot
+        resolution = await asyncio.to_thread(
+            self._resolver().resolve_lot, bbl, address=address, unit=unit
         )
+        return await self._read_resolution(jurisdiction, resolution)
 
     async def find_tax_status_by_address(
         self,
@@ -160,11 +179,22 @@ class NewYorkCityTaxConnector:
         unit: str | None = None,
     ) -> SourceResult:
         borough = nyc_borough(jurisdiction)
-        resolver = AddressResolver(geosearch=self._geosearch, open_data=self._open_data)
-        resolution = await asyncio.to_thread(resolver.resolve, address, borough=borough, unit=unit)
+        resolution = await asyncio.to_thread(
+            self._resolver().resolve, address, borough=borough, unit=unit
+        )
+        return await self._read_resolution(jurisdiction, resolution)
+
+    def _resolver(self) -> AddressResolver:
+        return AddressResolver(
+            geosearch=self._geosearch, open_data=self._open_data, today=self._today
+        )
+
+    async def _read_resolution(
+        self, jurisdiction: Jurisdiction, resolution: ParcelResolution
+    ) -> SourceResult:
         lot = resolution.lot
         if resolution.outcome not in _READ_OUTCOMES or lot is None:
-            _log("address_not_resolved", outcome=resolution.outcome.value)
+            _log("lot_not_resolved", outcome=resolution.outcome.value)
             return SourceResult(
                 source_id=self.source_id,
                 status=(
@@ -175,7 +205,7 @@ class NewYorkCityTaxConnector:
                 records=[resolution.model_dump(mode="json")],
                 warnings=list(resolution.notes),
                 requires_human_review=True,
-                metadata={"address_resolution": resolution.outcome.value},
+                metadata=_resolution_metadata(resolution),
             )
         notes = list(resolution.notes)
         result = await self._read(
@@ -186,7 +216,15 @@ class NewYorkCityTaxConnector:
             building_level=resolution.outcome is ResolutionOutcome.BUILDING_LEVEL,
             resolution=resolution,
         )
-        result.metadata["address_resolution"] = resolution.outcome.value
+        result.metadata.update(_resolution_metadata(resolution))
+        if resolution.given_bbl and resolution.given_bbl != lot.id:
+            given = parse_bbl(resolution.given_bbl)
+            if resolution.lot_source is LotSource.ADDRESS and given is not None:
+                result.warnings.insert(
+                    0,
+                    f"The lot given, {given.display}, isn't current; {lot.display}, found at "
+                    "the address, was read instead. Check it is the same property.",
+                )
         return result
 
     async def _read(
@@ -302,6 +340,13 @@ class NewYorkCityTaxConnector:
                 min_interval_seconds=self._settings.nyc_dof_portal_min_interval_seconds,
             )
         return self._portal
+
+
+def _resolution_metadata(resolution: ParcelResolution) -> dict[str, Any]:
+    return {
+        "address_resolution": resolution.outcome.value,
+        "lot_source": resolution.lot_source.value if resolution.lot_source else None,
+    }
 
 
 def _needs(message: str) -> SourceResult:

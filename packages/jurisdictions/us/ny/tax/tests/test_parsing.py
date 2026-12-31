@@ -10,7 +10,7 @@ from titlemcp_us_ny_tax.address import (
     split_address,
     street_key,
 )
-from titlemcp_us_ny_tax.bbl import Borough, borough_from_name, parse_bbl
+from titlemcp_us_ny_tax.bbl import Borough, borough_from_name, parse_bbl, parse_order_lot
 
 
 class BblTests(unittest.TestCase):
@@ -137,6 +137,39 @@ class StreetTests(unittest.TestCase):
         self.assertTrue(same_house_number("350", "350"))
         self.assertFalse(same_house_number("350", "350A"))
         self.assertFalse(same_house_number("350", None))
+
+
+class OrderLotTextTests(unittest.TestCase):
+    def test_the_current_lot_is_read_past_its_former_lots(self) -> None:
+        # The forms a title agency's orders use, numbers changed.
+        for text in (
+            "12",
+            "Lot 12",
+            "12 (FKA Old Lots 7, 8, 9, 10, 11)",
+            "12 (FKA p/o Old Lot 7)",
+            "12 (FKA p/o Lot 7, Lot 8, Lot 9, p/o Lot 10)",
+            "12 (f/k/a lot 7)",
+            "12 (formerly part of lot 7)",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(parse_order_lot(text), 12)
+
+    def test_anything_that_could_be_read_two_ways_is_refused(self) -> None:
+        for text in (
+            "",
+            None,
+            "12 & 13",
+            "12, 13",
+            "12-13",
+            "12 (now known as lot 7)",
+            "12 (n/k/a lot 7)",
+            "12 (a/k/a lot 7)",
+            "p/o 12",
+            "12345",
+            "0",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(parse_order_lot(text))
 
 
 if __name__ == "__main__":

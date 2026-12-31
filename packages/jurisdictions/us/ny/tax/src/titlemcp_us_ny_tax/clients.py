@@ -162,6 +162,27 @@ class OpenDataClient:
             },
         )
 
+    def condo_unit(self, bbl: Bbl) -> dict[str, Any] | None:
+        """The unit table's row for a condominium unit's own lot, if it is one."""
+        rows = self._rows(
+            CONDO_UNITS_DATASET,
+            {
+                "$select": "condo_base_boro,condo_number,unit_bbl,unit_designation",
+                "$where": f"unit_bbl='{bbl.id}'",
+                "$limit": "1",
+            },
+        )
+        return rows[0] if rows else None
+
+    def latest_tax_year(self, bbl: Bbl) -> int | None:
+        """The newest fiscal year NYC Finance has billed the lot property tax for."""
+        rows = self._rows(
+            CHARGES_DATASET,
+            {"$select": "max(taxyear) AS tax_year", "$where": f"parid='{bbl.id}' AND code='CHG'"},
+        )
+        value = str((rows[0] if rows else {}).get("tax_year") or "").strip()
+        return int(value) if value.isdigit() else None
+
     def _rows(self, dataset: str, params: dict[str, str]) -> list[dict[str, Any]]:
         url = f"{OPEN_DATA_URL}/{dataset}.json?{urllib.parse.urlencode(params)}"
         try:

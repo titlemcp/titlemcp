@@ -1,6 +1,20 @@
-"""From a property address to the one tax lot it names, or a plain reason why not.
+"""From an order's lot or address to the one tax lot to read, or a plain reason why not.
 
-The rules, from testing real orders:
+A lot the order already gives (its borough, block and lot) is used first, once
+checked; GeoSearch is the fallback. Checked means:
+
+- **Current.** The lot is in PLUTO, is a condominium unit's own lot, or NYC
+  Finance has billed it for the snapshot's fiscal year. A lot that is none of
+  these has usually been merged or split away, and a retired lot can show
+  nothing owed, so it is never read. With an address, the address's lot is used
+  instead and the answer says so; without one, the answer is ``lot_not_current``.
+- **The property's.** With an address, PLUTO's address for the lot is compared
+  first, which costs no extra lookup. Only when that differs (PLUTO keeps one
+  address per lot) or the lot has none (a condominium unit) is GeoSearch asked.
+  An address GeoSearch puts on another lot is a conflict: both lots are listed
+  and neither is read.
+
+For an address alone, the rules, from testing real orders:
 
 - A lot is taken only when GeoSearch has the exact house number on the same
   street in the same borough. GeoSearch answers every address with its nearest
@@ -17,7 +31,9 @@ The rules, from testing real orders:
 
 from __future__ import annotations
 
+from datetime import date
 from enum import StrEnum
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -53,6 +69,15 @@ class ResolutionOutcome(StrEnum):
     UNREADABLE = "unreadable"
     #: GeoSearch or NYC Open Data didn't answer.
     UNAVAILABLE = "unavailable"
+    #: The lot given is no longer a current tax lot, and no address gave one.
+    LOT_NOT_CURRENT = "lot_not_current"
+
+
+class LotSource(StrEnum):
+    #: The lot the order gave, checked.
+    ORDER = "order"
+    #: The lot GeoSearch found at the address.
+    ADDRESS = "address"
 
 
 class LotCandidate(BaseModel):
@@ -63,6 +88,8 @@ class LotCandidate(BaseModel):
     street: str | None = None
     borough: str | None = None
     unit: str | None = None
+    #: Where the candidate came from: the order or the address.
+    source: LotSource | None = None
 
 
 class ParcelResolution(BaseModel):
@@ -80,6 +107,10 @@ class ParcelResolution(BaseModel):
     #: A condominium's billing lot, which carries the building's charges.
     condo_billing_bbl: str | None = None
     unit: str | None = None
+    #: Where the lot read came from.
+    lot_source: LotSource | None = None
+    #: The lot the order gave, when it gave one, whether or not it was used.
+    given_bbl: str | None = None
     #: The lots that fit, when more than one does or when the unit is needed.
     candidates: list[LotCandidate] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
@@ -90,11 +121,190 @@ class ParcelResolution(BaseModel):
 
 
 class AddressResolver:
-    def __init__(self, *, geosearch: GeoSearchClient, open_data: OpenDataClient) -> None:
+    def __init__(
+        self,
+        *,
+        geosearch: GeoSearchClient,
+        open_data: OpenDataClient,
+        today: Any = date.today,
+    ) -> None:
         self._geosearch = geosearch
         self._open_data = open_data
+        self._today = today
+
+    def resolve_lot(
+        self,
+        lot: Bbl,
+        *,
+        address: str | None = None,
+        unit: str | None = None,
+    ) -> ParcelResolution:
+        """The order's lot, checked; the address's lot when the order's isn't current."""
+        given = {"given_bbl": lot.id}
+        try:
+            kind, row = self._current(lot)
+        except OpenDataError:
+            return ParcelResolution(
+                outcome=ResolutionOutcome.UNAVAILABLE,
+                borough=lot.borough.label,
+                unit=unit,
+                notes=["NYC Open Data didn't answer, so the lot given couldn't be checked."],
+                **given,
+            )
+        if kind is None:
+            retired = (
+                f"The lot given, {lot.display}, isn't a current tax lot: it isn't in PLUTO or "
+                "the condominium unit table, and NYC Finance hasn't billed it for the current "
+                "fiscal year. Lots merged or split away look like this, and their records can "
+                "show nothing owed, so it isn't read."
+            )
+            if not address:
+                return ParcelResolution(
+                    outcome=ResolutionOutcome.LOT_NOT_CURRENT,
+                    borough=lot.borough.label,
+                    unit=unit,
+                    notes=[retired + " Give the address to find the current lot."],
+                    **given,
+                )
+            found = self.resolve(address, borough=lot.borough, unit=unit)
+            used = (
+                f" The address was matched instead, to {parse_bbl(found.bbl).display}; check "
+                "it is the same property."
+                if found.bbl and parse_bbl(found.bbl)
+                else ""
+            )
+            return found.model_copy(
+                update={"given_bbl": lot.id, "notes": [retired + used] + found.notes}
+            )
+
+        notes: list[str] = []
+        if kind == "billed":
+            notes.append(
+                "The lot isn't in PLUTO yet, but NYC Finance bills it for the current fiscal "
+                "year, so it is current."
+            )
+        if address:
+            try:
+                conflict = self._conflict(lot, kind, row, address, unit, notes)
+            except OpenDataError:
+                conflict = None
+                notes.append(
+                    "GeoSearch didn't answer, so the address wasn't compared with the lot given."
+                )
+            if conflict is not None:
+                return conflict.model_copy(update=given)
+        if kind == "unit":
+            resolution = ParcelResolution(
+                outcome=ResolutionOutcome.RESOLVED,
+                bbl=lot.id,
+                borough=lot.borough.label,
+                unit=unit or (row or {}).get("unit_designation"),
+                notes=notes + ["The lot is a condominium unit's own lot."],
+            )
+        elif lot.is_condo_billing_lot and not unit and not address:
+            resolution = ParcelResolution(
+                outcome=ResolutionOutcome.BUILDING_LEVEL,
+                bbl=lot.id,
+                borough=lot.borough.label,
+                condo_billing_bbl=lot.id,
+                notes=notes
+                + [
+                    "This is a condominium's billing lot. Its charges are the building's, not "
+                    "any unit's; each unit is taxed on its own lot."
+                ],
+            )
+        else:
+            try:
+                resolution = self._lot_kind(lot, unit, notes, row=row)
+            except OpenDataError:
+                return ParcelResolution(
+                    outcome=ResolutionOutcome.UNAVAILABLE,
+                    borough=lot.borough.label,
+                    unit=unit,
+                    notes=notes + ["NYC Open Data didn't answer, so the unit couldn't be matched."],
+                    **given,
+                )
+        return resolution.model_copy(update={"lot_source": LotSource.ORDER, **given})
+
+    def _current(self, lot: Bbl) -> tuple[str | None, dict[str, Any] | None]:
+        """Whether the lot is a current tax lot, and the row that shows it."""
+        row = self._open_data.tax_lot(lot)
+        if row:
+            return "pluto", row
+        unit_row = self._open_data.condo_unit(lot)
+        if unit_row:
+            return "unit", unit_row
+        billed = self._open_data.latest_tax_year(lot)
+        extract = self._open_data.latest_extract() or self._today()
+        if billed is not None and billed >= _fiscal_year(extract):
+            return "billed", None
+        return None, None
+
+    def _conflict(
+        self,
+        lot: Bbl,
+        kind: str,
+        row: dict[str, Any] | None,
+        address: str,
+        unit: str | None,
+        notes: list[str],
+    ) -> ParcelResolution | None:
+        """None when the address agrees with the lot, or can't be checked; else the conflict."""
+        parts = split_address(address, borough=lot.borough, unit=unit)
+        if not parts.addresses:
+            notes.append("The address couldn't be read, so it wasn't compared with the lot.")
+            return None
+        if kind == "pluto" and _same_address(parts, str((row or {}).get("address") or "")):
+            notes.append("The address matches PLUTO's address for the lot.")
+            return None
+        lots = self._exact_lots(parts)
+        if not lots:
+            notes.append(
+                "GeoSearch has no lot at exactly the address, so the lot given wasn't checked "
+                "against it."
+            )
+            return None
+        if lot.id in lots or (kind == "unit" and self._same_condominium(row, lots)):
+            notes.append("GeoSearch puts the address on the lot given.")
+            return None
+        return ParcelResolution(
+            outcome=ResolutionOutcome.AMBIGUOUS,
+            borough=lot.borough.label,
+            unit=parts.unit,
+            candidates=[
+                LotCandidate(bbl=lot.id, borough=lot.borough.label, source=LotSource.ORDER),
+                *(c.model_copy(update={"source": LotSource.ADDRESS}) for c in lots.values()),
+            ],
+            notes=parts.notes
+            + [
+                f"The lot given, {lot.display}, isn't the lot GeoSearch finds at the address. "
+                "Neither is read; check which is the property."
+            ],
+        )
+
+    def _same_condominium(
+        self, unit_row: dict[str, Any] | None, lots: dict[str, LotCandidate]
+    ) -> bool:
+        """Whether the address is the building the unit lot belongs to."""
+        wanted = str((unit_row or {}).get("condo_number") or "").strip()
+        for key in lots:
+            billing = parse_bbl(key)
+            if billing is None or not billing.is_condo_billing_lot or not wanted:
+                continue
+            number = str((self._open_data.tax_lot(billing) or {}).get("condono") or "").strip()
+            if number.isdigit() and wanted.isdigit() and int(number) == int(wanted):
+                return True
+        return False
 
     def resolve(
+        self, address: str, *, borough: Borough | None = None, unit: str | None = None
+    ) -> ParcelResolution:
+        resolution = self._resolve(address, borough=borough, unit=unit)
+        return resolution.model_copy(
+            update={"lot_source": LotSource.ADDRESS if resolution.bbl else None}
+        )
+
+    def _resolve(
         self, address: str, *, borough: Borough | None = None, unit: str | None = None
     ) -> ParcelResolution:
         parts = split_address(address, borough=borough, unit=unit)
@@ -181,11 +391,18 @@ class AddressResolver:
                     break
         return lots
 
-    def _lot_kind(self, lot: Bbl, unit: str | None, notes: list[str]) -> ParcelResolution:
+    def _lot_kind(
+        self,
+        lot: Bbl,
+        unit: str | None,
+        notes: list[str],
+        *,
+        row: dict[str, Any] | None = None,
+    ) -> ParcelResolution:
         if lot.is_condo_billing_lot:
-            return self._condo_unit(lot, unit, notes)
+            return self._condo_unit(lot, unit, notes, row=row)
         if unit:
-            row = self._open_data.tax_lot(lot) or {}
+            row = row or self._open_data.tax_lot(lot) or {}
             building_class = str(row.get("bldgclass") or "").upper()
             if building_class.startswith(COOPERATIVE_CLASSES):
                 return ParcelResolution(
@@ -208,7 +425,14 @@ class AddressResolver:
             notes=notes,
         )
 
-    def _condo_unit(self, billing: Bbl, unit: str | None, notes: list[str]) -> ParcelResolution:
+    def _condo_unit(
+        self,
+        billing: Bbl,
+        unit: str | None,
+        notes: list[str],
+        *,
+        row: dict[str, Any] | None = None,
+    ) -> ParcelResolution:
         notes = notes + [
             "The address is a condominium's billing lot, which carries the building's charges. "
             "Each unit is taxed on its own lot."
@@ -224,7 +448,7 @@ class AddressResolver:
                 notes=notes + ["Give the unit to find the unit's own lot."],
                 **common,
             )
-        row = self._open_data.tax_lot(billing) or {}
+        row = row or self._open_data.tax_lot(billing) or {}
         condo_number = str(row.get("condono") or "").strip()
         units = self._open_data.condo_units(billing.borough, condo_number) if condo_number else []
         wanted = normalize_unit(unit)
@@ -263,6 +487,22 @@ class AddressResolver:
             ],
             **common,
         )
+
+
+def _fiscal_year(day: date) -> int:
+    """NYC's fiscal year, which runs July 1 to June 30 and is named for the year it ends."""
+    return day.year + 1 if day.month >= 7 else day.year
+
+
+def _same_address(parts: AddressParts, pluto_address: str) -> bool:
+    number, _, street = pluto_address.strip().partition(" ")
+    if not number or not street:
+        return False
+    return any(
+        same_house_number(house, number) and same_street(address.street, street)
+        for address in parts.addresses
+        for house in address.house_numbers
+    )
 
 
 def _query(address: StreetAddress, number: str) -> str:

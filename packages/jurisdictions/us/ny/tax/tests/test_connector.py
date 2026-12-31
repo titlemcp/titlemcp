@@ -324,11 +324,21 @@ class FailureTests(unittest.IsolatedAsyncioTestCase):
                 portal=FakePortal(PortalAccount(found=False, data_current_as_of=DATA_CURRENT))
             ),
             BROOKLYN,
-            "3999990001",
+            "3999910012",
         )
 
         self.assertIs(result.status, SourceResultStatus.NO_RESULTS)
         self.assertEqual(record["status"], "parcel_not_found")
+
+    async def test_a_lot_no_city_record_has_is_not_read(self) -> None:
+        portal = FakePortal(account("balance_paid_in_full.html"))
+
+        result, record = await read(connector(portal=portal), BROOKLYN, "3999990001")
+
+        self.assertIs(result.status, SourceResultStatus.NO_RESULTS)
+        self.assertEqual(portal.lookups, 0)
+        self.assertEqual(record["outcome"], "lot_not_current")
+        self.assertEqual(record["given_bbl"], "3999990001")
 
     async def test_a_blocked_portal_falls_back_to_the_snapshot_and_says_so(self) -> None:
         result, record = await read(
@@ -341,16 +351,14 @@ class FailureTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(record["status"], "paid")
 
     async def test_no_source_answering_is_failed(self) -> None:
-        result, _ = await read(
-            connector(
-                portal=FakePortal(error=PortalError("down")), open_data=FakeOpenData(fail=True)
-            ),
-            QUEENS,
-            "4999930056",
+        portal = FakePortal(error=PortalError("down"))
+        result, record = await read(
+            connector(portal=portal, open_data=FakeOpenData(fail=True)), QUEENS, "4999930056"
         )
 
         self.assertIs(result.status, SourceResultStatus.FAILED)
-        self.assertEqual(result.records, [])
+        self.assertEqual(record["outcome"], "unavailable")
+        self.assertEqual(portal.lookups, 0)
 
     async def test_a_parcel_that_isnt_a_bbl_needs_configuration(self) -> None:
         result, _ = await read(connector(), MANHATTAN, "350 5th Avenue")
@@ -449,6 +457,64 @@ class AddressTests(unittest.IsolatedAsyncioTestCase):
         ).upper()
         for secret in ("FICTION", "400 ", "1999951001", "1999957501", "99995", "1A"):
             self.assertNotIn(secret, logged)
+
+
+class OrderLotTests(unittest.IsolatedAsyncioTestCase):
+    async def test_the_orders_lot_is_read_and_checked_against_the_address(self) -> None:
+        # The lot has no PLUTO address here, so GeoSearch is asked; it finds no lot at the
+        # address, which leaves the order's current lot in use.
+        geo = FakeGeoSearch()
+        c = connector(
+            portal=FakePortal(account("balance_overdue.html", "payhist_none.html")), geo=geo
+        )
+
+        result = await c.find_tax_status(
+            BROOKLYN, PropertyTaxQuery(parcel_id="3999910012"), address="100 Sample St"
+        )
+
+        self.assertEqual(result.records[0]["parcel_id"], "3999910012")
+        self.assertEqual(result.metadata["lot_source"], "order")
+        self.assertEqual(geo.queries, ["100 SAMPLE ST, Brooklyn"])
+
+    async def test_a_retired_lot_is_replaced_only_with_a_warning(self) -> None:
+        geo = FakeGeoSearch(
+            {"100 SAMPLE STREET": [feature("100", "SAMPLE STREET", "Brooklyn", "3999910012")]}
+        )
+        data = FakeOpenData(
+            charges=CHARGES,
+            pluto=pluto_rows(),
+            history={"3999910013": [{"code": "CHG", "taxyear": "2026"}]},
+        )
+        c = connector(
+            portal=FakePortal(account("balance_overdue.html", "payhist_none.html")),
+            geo=geo,
+            open_data=data,
+        )
+
+        result = await c.find_tax_status(
+            BROOKLYN, PropertyTaxQuery(parcel_id="3999910013"), address="100 Sample Street"
+        )
+
+        record = result.records[0]
+        self.assertEqual(record["parcel_id"], "3999910012")
+        self.assertEqual(result.metadata["lot_source"], "address")
+        self.assertIn("block 99991 lot 13, isn't current", result.warnings[0])
+        resolution = record["source_specific"]["address_resolution"]
+        self.assertEqual(resolution["given_bbl"], "3999910013")
+
+    async def test_a_conflicting_address_reads_nothing(self) -> None:
+        geo = FakeGeoSearch(
+            {"700 ELSEWHERE STREET": [feature("700", "ELSEWHERE STREET", "Brooklyn", "3999910012")]}
+        )
+        portal = FakePortal(account("balance_paid_in_full.html"))
+
+        result = await connector(portal=portal, geo=geo).find_tax_status(
+            BROOKLYN, PropertyTaxQuery(parcel_id="3999970001"), address="700 Elsewhere St"
+        )
+
+        self.assertIs(result.status, SourceResultStatus.NO_RESULTS)
+        self.assertEqual(result.records[0]["outcome"], "ambiguous")
+        self.assertEqual(portal.lookups, 0)
 
 
 class RoutingAndContractTests(unittest.IsolatedAsyncioTestCase):
@@ -564,6 +630,42 @@ class ToolsetTests(unittest.IsolatedAsyncioTestCase):
         answer = await self.tool(c)(bbl="Manhattan block 835 lot 41")
 
         self.assertEqual(answer["records"][0]["status"], "due")
+
+    async def test_the_tool_takes_the_orders_block_and_lot(self) -> None:
+        geo = FakeGeoSearch()
+        c = connector(
+            portal=FakePortal(account("balance_overdue.html", "payhist_none.html")), geo=geo
+        )
+
+        answer = await self.tool(c)(
+            borough="Kings", block="99991", lot="12", address="100 Sample St"
+        )
+
+        self.assertEqual(answer["records"][0]["parcel_id"], "3999910012")
+        self.assertEqual(answer["metadata"]["lot_source"], "order")
+
+    async def test_the_tool_falls_back_to_the_address_without_a_lot(self) -> None:
+        geo = FakeGeoSearch(
+            {"100 SAMPLE STREET": [feature("100", "SAMPLE STREET", "Brooklyn", "3999910012")]}
+        )
+        c = connector(
+            portal=FakePortal(account("balance_overdue.html", "payhist_none.html")), geo=geo
+        )
+
+        answer = await self.tool(c)(borough="Brooklyn", block="", lot="", address="100 Sample St")
+
+        self.assertEqual(answer["metadata"]["lot_source"], "address")
+
+    async def test_the_tool_refuses_half_a_lot(self) -> None:
+        function = self.tool(connector())
+
+        for kwargs in (
+            {"borough": "Kings", "block": "99991"},
+            {"block": "99991", "lot": "12"},
+            {"borough": "Kings", "block": "99991", "lot": "12", "bbl": "3999910012"},
+        ):
+            with self.subTest(**kwargs):
+                self.assertEqual((await function(**kwargs))["status"], "requires_configuration")
 
     async def test_the_tool_needs_an_address_or_bbl_and_a_real_borough(self) -> None:
         function = self.tool(connector())

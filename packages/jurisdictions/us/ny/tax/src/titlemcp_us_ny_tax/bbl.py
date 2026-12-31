@@ -139,3 +139,32 @@ def parse_bbl(text: str | None) -> Bbl | None:
     except ValueError:
         return None
     return None
+
+
+#: What may follow a lot number in an order's lot field: a note of the lots it was.
+_FORMER_LOTS = re.compile(
+    r"^\(?\s*(?:F/?K/?A|FORMERLY(?:\s+KNOWN\s+AS)?|P/O|PART\s+OF)\b[^()]*\)?$",
+    re.IGNORECASE,
+)
+_ORDER_LOT = re.compile(r"^\s*(?:LOT\s*)?(\d{1,4})\s*(.*?)\s*$", re.IGNORECASE)
+
+
+def parse_order_lot(text: str | int | None) -> int | None:
+    """The current lot number in an order's lot field, or None when it isn't plain.
+
+    Title files write the current lot first and the lots it was made from after it,
+    such as ``12 (FKA Old Lots 7, 8)``. Only that shape is read: a second lot
+    (``12 & 13``), a lot it is now known as, or anything else that could be read
+    two ways gives None, so the caller asks rather than picks.
+    """
+    if isinstance(text, int):
+        return text if 1 <= text <= 9999 else None
+    match = _ORDER_LOT.match(str(text or ""))
+    if not match:
+        return None
+    number, rest = int(match.group(1)), match.group(2)
+    if not 1 <= number <= 9999:
+        return None
+    if rest and not _FORMER_LOTS.match(rest):
+        return None
+    return number

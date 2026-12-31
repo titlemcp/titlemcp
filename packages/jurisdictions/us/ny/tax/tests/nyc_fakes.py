@@ -69,9 +69,12 @@ class FakeOpenData:
         pluto: dict[str, dict[str, Any]] | None = None,
         units: list[dict[str, Any]] | None = None,
         extract: date | None = SNAPSHOT_DATE,
+        history: dict[str, list[dict[str, Any]]] | None = None,
         fail: bool = False,
     ) -> None:
         self.charges = charges or {}
+        # Bills from older snapshots, which only the tax-year question sees.
+        self.history = history or {}
         self.pluto = pluto or {}
         self.units = units or []
         self.extract = extract
@@ -89,10 +92,20 @@ class FakeOpenData:
                 value = f"{self.extract.isoformat()}T00:00:00.000" if self.extract else None
                 return [{"extract": value}] if value else [{}]
             lot = where.split("parid='")[1].split("'")[0]
+            if "max(taxyear)" in params.get("$select", ""):
+                years = [
+                    int(row["taxyear"])
+                    for row in self.charges.get(lot, []) + self.history.get(lot, [])
+                    if row.get("code") == "CHG" and str(row.get("taxyear") or "").isdigit()
+                ]
+                return [{"tax_year": str(max(years))}] if years else [{}]
             return self.charges.get(lot, [])
         if "64uk-42ks" in url:
             lot = where.split("bbl='")[1].split("'")[0]
             return [self.pluto[lot]] if lot in self.pluto else []
+        if "eguu-7ie3" in url and "unit_bbl='" in where:
+            lot = where.split("unit_bbl='")[1].split("'")[0]
+            return [u for u in self.units if u["unit_bbl"].split(".")[0] == lot][:1]
         if "eguu-7ie3" in url:
             number = where.split("condo_number='")[1].split("'")[0]
             return [u for u in self.units if u["condo_number"] == number]
@@ -121,7 +134,10 @@ class FakePortal(PortalClient):
 
 def pluto_rows() -> dict[str, dict[str, Any]]:
     rows = fixture("open_data/pluto.json")
-    return {row["bbl"].split(".")[0]: row for group in rows.values() for row in group}
+    found = {row["bbl"].split(".")[0]: row for group in rows.values() for row in group}
+    # The study's lot with only an agency charge: a vacant lot, current in PLUTO.
+    found["5999940078"] = {"bbl": "5999940078.00000000", "bldgclass": "V0", "unitsres": "0"}
+    return found
 
 
 def _key(text: str) -> tuple[str, ...]:
