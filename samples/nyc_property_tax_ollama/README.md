@@ -22,11 +22,10 @@ python -m pip install -e packages/jurisdictions/us/ny/tax
 ```
 
 No credentials are needed. The address is found with NYC Planning's GeoSearch
-and the charges are read from NYC Open Data. Those are a quarterly snapshot, so
-the answer is dated and a zero is never read as paid. NYC Finance's portal,
-which shows today's balances, interest and payments, is read only when
-`TITLE_MCP_NYC_DOF_PORTAL_ENABLED=true`; leave it off until your use of the
-portal is authorized. See [CONFIGURATION.md](../../docs/CONFIGURATION.md).
+and today's balances, interest and payments are read from NYC Finance's portal.
+NYC Open Data's quarterly snapshot is compared with it, and stands in, marked as
+not live, when the portal can't be read or `TITLE_MCP_NYC_DOF_PORTAL_ENABLED=false`.
+See [CONFIGURATION.md](../../docs/CONFIGURATION.md).
 
 ## Run
 
@@ -50,7 +49,7 @@ The tool returns a `title_mcp.property_tax_status` record. It has:
 - each tax year's installments, with interest, fees and discounts apart;
 - other charges, such as business district and inspection charges;
 - the amounts past due and coming due;
-- payments, where the portal is read;
+- payments;
 - `paid`, `due`, `past_due` or `unknown`;
 - the date of the data, and notes for the reviewer.
 

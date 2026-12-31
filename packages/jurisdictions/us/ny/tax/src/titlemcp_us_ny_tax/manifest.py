@@ -30,6 +30,6 @@ def capability_manifest() -> CapabilityManifest:
         metadata={
             "sources": ["us-ny-nyc-dof-tax"],
             "open_data": ["scjx-j6np", "64uk-42ks", "eguu-7ie3"],
-            "portal": "off unless TITLE_MCP_NYC_DOF_PORTAL_ENABLED is set",
+            "portal": "on unless TITLE_MCP_NYC_DOF_PORTAL_ENABLED is false",
         },
     )

@@ -25,6 +25,7 @@ answers `requires_configuration` with the variable to set.
 | `TITLE_MCP_SERPAPI_API_KEY` | `hoa_contact_search` | A SerpAPI account. |
 | `TITLE_MCP_SMART_PROXY` | `parcel_lookup` | A rotating proxy service, as `user:password@host`. See [Parcel Provider](#parcel-provider). |
 | `TITLE_MCP_ANTHROPIC_API_KEY` | Exam extraction, a library service with no MCP tool | An Anthropic API key. |
+| `TITLE_MCP_ALERT_WEBHOOK_URL` | Posting [source alerts](#source-alerts), which are otherwise only logged | A Slack incoming webhook, or one like it. |
 | `TITLE_MCP_POSTGRES_DSN` | Durable workflow state | Your Postgres database. See [State Backend](#state-backend). |
 
 [`.env.example`](../.env.example) lists them. To see which are set on a running
@@ -237,21 +238,62 @@ than two days old. With no cached copy and no network, screening returns `failed
 
 ## New York City Property Tax
 
-`titlemcp-us-ny-tax` reads NYC Finance's open data with no setting. Its live
-portal is off until it is switched on:
+`titlemcp-us-ny-tax` works with no setting. It reads live balances from NYC
+Finance's Property Tax Public Access portal, and uses NYC Open Data's quarterly
+snapshot as history and as a fallback that is marked as not live.
 
 ```env
-TITLE_MCP_NYC_DOF_PORTAL_ENABLED=false
+TITLE_MCP_NYC_DOF_PORTAL_ENABLED=true
 TITLE_MCP_NYC_DOF_PORTAL_TIMEOUT_SECONDS=30
 TITLE_MCP_NYC_DOF_PORTAL_MIN_INTERVAL_SECONDS=1
+TITLE_MCP_NYC_DOF_PORTAL_FAILURE_THRESHOLD=5
+TITLE_MCP_NYC_DOF_PORTAL_COOLDOWN_SECONDS=300
+TITLE_MCP_NYC_DOF_PORTAL_BLOCK_COOLDOWN_SECONDS=3600
+TITLE_MCP_NYC_DOF_PORTAL_REUSE_SECONDS=600
 TITLE_MCP_NYC_OPEN_DATA_TIMEOUT_SECONDS=30
+TITLE_MCP_NYC_SNAPSHOT_STALE_DAYS=120
 ```
 
-Switch the portal on only once NYC Finance has given permission to read it from
-a server. With it off, New York City tax answers come from the quarterly
-Property Charges Balance snapshot, and a lot showing nothing owed is `unknown`
-rather than `paid`. See the package's
+To stop every request to the portal, set `TITLE_MCP_NYC_DOF_PORTAL_ENABLED=false`
+and restart the server; settings are read when it starts. The pause between
+requests can be raised but not set below one second. See the package's
 [README](../packages/jurisdictions/us/ny/tax/README.md).
+
+## Source Alerts
+
+A connector can report that a source it reads is failing or giving answers that
+don't add up. Each alert is logged by `title_mcp.sources.monitor`. To be told as
+well, give an address to post to:
+
+```env
+TITLE_MCP_ALERT_WEBHOOK_URL=
+TITLE_MCP_ALERT_REPEAT_MINUTES=60
+TITLE_MCP_ALERT_DIGEST_MINUTES=15
+TITLE_MCP_ALERT_UNSURE_RATE=0.5
+TITLE_MCP_ALERT_UNSURE_WINDOW=50
+TITLE_MCP_ALERT_UNSURE_MINIMUM=20
+```
+
+- **The address** is sent `{"text": "..."}`, which Slack incoming webhooks and
+  compatible services take. Treat it as a secret. Without it, alerts are only
+  logged.
+- **Critical alerts** are sent at once. **Warnings** are gathered and sent
+  together every `DIGEST` minutes.
+- **The same problem** is sent at most once per `REPEAT` minutes, with how many
+  times it was seen. A **recovery** is sent when a failing source works again.
+- **`unsure_rate_high`** is raised when `UNSURE_RATE` of the last `UNSURE_WINDOW`
+  lookups were partial or unknown, once there are `UNSURE_MINIMUM` of them.
+- **What an alert says:** environment (`TITLE_MCP_ENVIRONMENT`), severity,
+  connector, source, code, time, correlation ID, reason, fallback and what to do.
+  Never an address, parcel, owner, amount, cookie or page.
+
+Sending happens in the background: a failed notification is retried twice, logged
+and dropped, and never affects a lookup.
+
+The `titlemcp://server/runtime` resource has each connector's counts, rates,
+latency, circuit breaker state and open alerts under `source_monitoring`. They are
+kept in memory for each server process and start over when it restarts. A
+connector names its own counts, and its rates with `SourceMonitor.define_rates`.
 
 ## SerpAPI
 

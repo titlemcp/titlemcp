@@ -12,33 +12,40 @@ The portal is Tyler's iasWorld public access. For one lot it shows:
 The search page says how current the data is ("Data Current as of ...").
 
 A first visit is sent to a disclaimer that has to be agreed to before searching;
-the client agrees once per session. Using the portal this way needs the City's
-permission, so the connector only builds this client when
-``TITLE_MCP_NYC_DOF_PORTAL_ENABLED`` is set.
+the client agrees once per session. The disclaimer says the data may not be up
+to date and is for information only. ``TITLE_MCP_NYC_DOF_PORTAL_ENABLED=false``
+stops every request to the portal.
 
 The client sends only the borough, block and lot. It identifies itself as
-TitleMCP, keeps to one request at a time with a pause between requests, and
-stops at the first sign of a challenge or block rather than working around it.
+TitleMCP, reads one lot at a time with a pause between requests, waits as long as
+a Retry-After says, and stops at the first challenge, refusal or block rather
+than working around it. CityPay, the payment site, is never contacted.
+
+A page is only believed when it can be checked: the lot in its header, the
+column names, each row's arithmetic and the page's own totals. Anything else
+raises, so a changed page is never read as nothing owed.
 """
 
 from __future__ import annotations
 
 import re
-import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
-from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+from datetime import UTC, date, datetime
+from decimal import Decimal
 from html import unescape
 from html.parser import HTMLParser
+from http.client import HTTPException
 from typing import Any
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from titlemcp_us_ny_tax.bbl import Bbl, borough_from_name
+from titlemcp_us_ny_tax.gate import SourceBusy, SourceGate, SourcePaused, retry_after_seconds
 
 BASE_URL = "https://a836-pts-access.nyc.gov/care/"
 HOME_URL = f"{BASE_URL}forms/htmlframe.aspx?mode=content/home.htm"
@@ -56,18 +63,95 @@ _BLOCKED = re.compile(
     re.I,
 )
 _LONG_DATE = r"([A-Z][a-z]+\s+\d{1,2},\s*\d{4})"
+_TABLE_OPEN = r"<table[^>]*\bid=[\"']{}[\"'][^>]*>"
+_AMOUNT = re.compile(
+    r"(?P<open>\()?(?P<minus>-)?\$?(?P<amount>(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?)(?(open)\))"
+)
+#: The amount columns, and the charge line's field for each.
+_BALANCE_AMOUNTS = {
+    "Charge Amt.": "charge",
+    "Discount": "discount",
+    "Interest": "interest",
+    "Other/Fees": "fees",
+    "Total": "total",
+}
+_SUMMARY_COLUMNS = ("Year", *_BALANCE_AMOUNTS)
+_BALANCE_COLUMNS = (
+    "Year",
+    "Period",
+    "Charge Type",
+    "Account ID",
+    "Due Date",
+    *_BALANCE_AMOUNTS,
+)
+_PAYMENT_COLUMNS = ("Payment Credited Date", "Payment Activity Date", "Payment #", "Amount")
+_PAYMENT_DETAIL_COLUMNS = (
+    *_PAYMENT_COLUMNS[:3],
+    "Charge Type",
+    "Payment Type",
+    "Account ID",
+    "Year",
+    "Period",
+    "Amount",
+)
+#: How many recent readings are kept to answer a repeated lookup.
+_KEPT_READINGS = 256
 
 
 class PortalError(RuntimeError):
     """The portal didn't give a page that can be read for this lot."""
 
+    code = "portal_unavailable"
+
+    def __init__(
+        self, message: str, *, detail: str | None = None, retry_after: float | None = None
+    ) -> None:
+        super().__init__(message)
+        #: An HTTP status or an exception's name; never anything about the lot.
+        self.detail = detail
+        self.retry_after = retry_after
+
+
+class PortalPaused(PortalError):
+    """Requests to the portal are stopped for now, so none was sent."""
+
+    code = "portal_paused"
+
+
+class PortalBusy(PortalError):
+    """Too many lookups were waiting for the portal, so none was sent."""
+
+    code = "portal_busy"
+
 
 class PortalBlocked(PortalError):
     """The portal answered with a challenge, a block or a refusal. Not retried."""
 
+    code = "portal_blocked"
+
+
+class PortalThrottled(PortalBlocked):
+    """The portal said there were too many requests (HTTP 429)."""
+
+    code = "portal_throttled"
+
 
 class PortalMismatch(PortalError):
     """The page the portal showed is for a different lot than the one asked for."""
+
+    code = "wrong_lot_returned"
+
+
+class PortalUnreadable(PortalError):
+    """The page isn't laid out as expected, or a value on it can't be read."""
+
+    code = "unexpected_page"
+
+
+class PortalDiscrepancy(PortalUnreadable):
+    """The page's amounts don't add up to its own totals."""
+
+    code = "totals_do_not_reconcile"
 
 
 class PortalChargeLine(BaseModel):
@@ -103,7 +187,7 @@ class PortalPayment(BaseModel):
     account_id: str | None = None
     tax_year: int | None = None
     period: str | None = None
-    #: As a positive number; the portal shows payments as negatives.
+    #: Positive for a payment, negative for a reversal; the portal shows the opposite.
     amount: Decimal
 
 
@@ -131,6 +215,12 @@ class PortalAccount(BaseModel):
     payments: list[PortalPayment] = Field(default_factory=list)
     #: Whether the Payment History page was read; its absence isn't "no payments".
     payments_read: bool = False
+    #: Why the Payment History page wasn't read: a PortalError's code and detail.
+    payments_error: str | None = None
+    payments_error_detail: str | None = None
+    #: When the portal was asked, and how long it took to answer.
+    read_at: datetime | None = None
+    read_seconds: float | None = None
 
 
 class PortalClient:
@@ -141,59 +231,123 @@ class PortalClient:
         *,
         timeout_seconds: float = 30.0,
         min_interval_seconds: float = 1.0,
+        block_seconds: float = 3600.0,
+        reuse_seconds: float = 0.0,
+        gate: SourceGate | None = None,
         opener: Any | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.timeout_seconds = timeout_seconds
-        self.min_interval_seconds = min_interval_seconds
+        # The portal keeps the search in the session, so lookups go one at a time.
+        self.gate = gate or SourceGate(
+            min_interval_seconds=min_interval_seconds, clock=clock, sleep=sleep
+        )
+        self._block_seconds = block_seconds
+        self._reuse_seconds = reuse_seconds
         self._opener = opener or build_opener(HTTPCookieProcessor())
         self._clock = clock
-        self._sleep = sleep
-        self._lock = threading.Lock()
-        self._last_request = float("-inf")
+        self._recent: OrderedDict[str, tuple[float, PortalAccount]] = OrderedDict()
+        #: HTTP 429 answers since the portal last gave a page.
+        self.throttles = 0
 
     def account(self, bbl: Bbl) -> PortalAccount:
-        # The portal keeps the search in the session, so lookups go one at a time.
-        with self._lock:
-            form_html, _ = self._request(SEARCH_URL)
-            data_current = parse_data_current(form_html)
-            fields = form_fields(form_html)
-            fields.update(
-                {
-                    "inpParid": str(int(bbl.borough)),
-                    "inpTag": str(bbl.block),
-                    "inpStat": str(bbl.lot),
-                    "inpVind": "",
-                    "hdAction": "Search",
-                    "PageNum": "1",
-                }
+        """The lot's open charges and payments, or a ``PortalError`` saying why not.
+
+        A reading less than ``reuse_seconds`` old is given again without asking."""
+        try:
+            with self.gate.turn():
+                recent = self._reusable(bbl)
+                if recent is not None:
+                    return recent
+                started = self._clock()
+                try:
+                    account = self._read(bbl)
+                except PortalError as exc:
+                    self._stop_or_count(exc)
+                    raise
+                account.read_seconds = self._clock() - started
+                account.read_at = datetime.now(UTC)
+                self.gate.succeeded()
+                if self.gate.state == "closed":
+                    self.throttles = 0
+                self._remember(bbl, account)
+                return account
+        except SourcePaused as exc:
+            raise PortalPaused(str(exc)) from exc
+        except SourceBusy as exc:
+            raise PortalBusy(str(exc)) from exc
+
+    def _stop_or_count(self, exc: PortalError) -> None:
+        if isinstance(exc, PortalThrottled):
+            self.throttles += 1
+            self.gate.pause(max(exc.retry_after or 0.0, self.gate.cooldown_seconds))
+        elif isinstance(exc, PortalBlocked):
+            self.gate.pause(max(exc.retry_after or 0.0, self._block_seconds))
+        elif exc.retry_after is not None:
+            self.gate.pause(exc.retry_after)
+        else:
+            self.gate.failed()
+
+    def _reusable(self, bbl: Bbl) -> PortalAccount | None:
+        kept = self._recent.get(bbl.id)
+        if kept is None or self._clock() - kept[0] >= self._reuse_seconds:
+            return None
+        return kept[1].model_copy(deep=True)
+
+    def _remember(self, bbl: Bbl, account: PortalAccount) -> None:
+        if not self._reuse_seconds or account.payments_error:
+            return
+        self._recent[bbl.id] = (self._clock(), account.model_copy(deep=True))
+        self._recent.move_to_end(bbl.id)
+        while len(self._recent) > _KEPT_READINGS:
+            self._recent.popitem(last=False)
+
+    def _read(self, bbl: Bbl) -> PortalAccount:
+        form_html, _ = self._request(SEARCH_URL)
+        data_current = parse_data_current(form_html)
+        fields = form_fields(form_html)
+        fields.update(
+            {
+                "inpParid": str(int(bbl.borough)),
+                "inpTag": str(bbl.block),
+                "inpStat": str(bbl.lot),
+                "inpVind": "",
+                "hdAction": "Search",
+                "PageNum": "1",
+            }
+        )
+        html, url = self._request(SEARCH_URL, data=fields, referer=SEARCH_URL)
+        data_current = data_current or parse_data_current(html)
+        if _NOT_FOUND.search(html):
+            return PortalAccount(found=False, data_current_as_of=data_current)
+        index = session_index(html, url)
+        if index is None:
+            if re.search(r"SearchResults", html):
+                raise PortalUnreadable("The portal listed several records for the lot.")
+            raise PortalUnreadable("The portal's search answered with a page it doesn't recognize.")
+        balance_html, _ = self._request(BALANCE_URL.format(s=index[0], i=index[1]), referer=url)
+        _check_lot(balance_html, bbl)
+        balance = parse_balance(balance_html)
+        if not balance.shows_account:
+            raise PortalUnreadable(
+                "The portal's balance page lists no charges and doesn't say it is paid in full."
             )
-            html, url = self._request(SEARCH_URL, data=fields, referer=SEARCH_URL)
-            data_current = data_current or parse_data_current(html)
-            if _NOT_FOUND.search(html):
-                return PortalAccount(found=False, data_current_as_of=data_current)
-            index = session_index(html, url)
-            if index is None:
-                if re.search(r"SearchResults", html):
-                    raise PortalError("The portal listed several records for the lot.")
-                raise PortalError("The portal's search answered with a page it doesn't recognize.")
-            balance_html, _ = self._request(BALANCE_URL.format(s=index[0], i=index[1]), referer=url)
-            balance = parse_balance(balance_html)
-            _check_lot(balance, bbl)
+        account = PortalAccount(found=True, data_current_as_of=data_current, balance=balance)
+        # The balance has been checked by now, so a problem here doesn't lose it.
+        try:
             payments_html, _ = self._request(
                 PAYMENTS_URL.format(s=index[0], i=index[1]), referer=url
             )
-            payments_header = parse_balance(payments_html)
-            _check_lot(payments_header, bbl)
-            payments, payments_read = parse_payments(payments_html)
-            return PortalAccount(
-                found=True,
-                data_current_as_of=data_current,
-                balance=balance,
-                payments=payments,
-                payments_read=payments_read,
-            )
+            _check_lot(payments_html, bbl)
+            account.payments, account.payments_read = parse_payments(payments_html)
+            if not account.payments_read:
+                raise PortalUnreadable("The portal's payment page isn't one it recognizes.")
+        except PortalError as exc:
+            account.payments_error, account.payments_error_detail = exc.code, exc.detail
+            if isinstance(exc, PortalBlocked) or exc.retry_after is not None:
+                self._stop_or_count(exc)
+        return account
 
     def _request(
         self, url: str, *, data: dict[str, str] | None = None, referer: str | None = None
@@ -210,9 +364,7 @@ class PortalClient:
     def _open(
         self, url: str, *, data: dict[str, str] | None = None, referer: str | None = None
     ) -> tuple[str, str]:
-        wait = self.min_interval_seconds - (self._clock() - self._last_request)
-        if wait > 0:
-            self._sleep(wait)
+        self.gate.pace()
         headers = {
             "User-Agent": USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -230,23 +382,40 @@ class PortalClient:
                 body = response.read().decode("utf-8", errors="replace")
                 final_url = response.geturl()
         except HTTPError as exc:
-            if exc.code in (401, 403, 429):
-                raise PortalBlocked(f"The portal refused the request (HTTP {exc.code}).") from exc
-            raise PortalError(f"The portal answered HTTP {exc.code}.") from exc
-        except (URLError, TimeoutError, OSError) as exc:
-            raise PortalError(f"The portal could not be reached: {type(exc).__name__}.") from exc
+            detail, retry_after = f"HTTP {exc.code}", retry_after_seconds(exc.headers)
+            if exc.code == 429:
+                raise PortalThrottled(
+                    "The portal said there were too many requests (HTTP 429).",
+                    detail=detail,
+                    retry_after=retry_after,
+                ) from exc
+            if exc.code in (401, 403):
+                raise PortalBlocked(
+                    f"The portal refused the request (HTTP {exc.code}).",
+                    detail=detail,
+                    retry_after=retry_after,
+                ) from exc
+            raise PortalError(
+                f"The portal answered HTTP {exc.code}.", detail=detail, retry_after=retry_after
+            ) from exc
+        except (OSError, HTTPException) as exc:
+            raise PortalError(
+                f"The portal could not be reached: {type(exc).__name__}.",
+                detail=type(exc).__name__,
+            ) from exc
         finally:
-            self._last_request = self._clock()
+            self.gate.requested()
         if _BLOCKED.search(body):
             raise PortalBlocked("The portal answered with a challenge or block page.")
         return body, final_url
 
 
-def _check_lot(page: PortalBalancePage, bbl: Bbl) -> None:
-    borough = borough_from_name(page.borough_name)
-    if page.block is None or page.lot is None or borough is None:
-        raise PortalMismatch("The portal's page doesn't say which lot it shows.")
-    if (borough, page.block, page.lot) != (bbl.borough, bbl.block, bbl.lot):
+def _check_lot(html: str, bbl: Bbl) -> None:
+    borough_name, block, lot = page_lot(html)
+    borough = borough_from_name(borough_name)
+    if block is None or lot is None or borough is None:
+        raise PortalUnreadable("The portal's page doesn't say which lot it shows.")
+    if (borough, block, lot) != (bbl.borough, bbl.block, bbl.lot):
         raise PortalMismatch("The portal showed a different lot than the one asked for.")
 
 
@@ -299,90 +468,149 @@ def parse_data_current(html: str) -> date | None:
     return _long_date(match.group(1)) if match else None
 
 
-def parse_balance(html: str) -> PortalBalancePage:
-    """The Account Balance page (or any datalet page's header)."""
+def page_lot(html: str) -> tuple[str | None, int | None, int | None]:
+    """The borough, block and lot in a datalet page's header."""
     text = _text(html)
     borough = re.search(r"Borough:\s*([A-Z][A-Z ]*?[A-Z])(?=\s+(?:Block|Tax|Bill|$)|\s*$)", text)
     block_lot = re.search(r"Block:\s*(\d+)\s+Lot:\s*(\d+)", text)
+    return (
+        borough.group(1) if borough else None,
+        int(block_lot.group(1)) if block_lot else None,
+        int(block_lot.group(2)) if block_lot else None,
+    )
+
+
+def parse_balance(html: str) -> PortalBalancePage:
+    """The Account Balance page, checked against its own totals.
+
+    Raises ``PortalUnreadable`` when the page isn't laid out as expected and
+    ``PortalDiscrepancy`` when its amounts don't add up."""
+    borough, block, lot = page_lot(html)
     as_of = re.search(r'id="dtInput"[^>]*\bvalue="(\d{4}-\d{2}-\d{2})', html) or re.search(
         r'\bvalue="(\d{4}-\d{2}-\d{2})"[^>]*\bid="dtInput"', html
     )
-    paid = re.search(r"paid in full as of\s*" + _LONG_DATE, text, re.I)
-    lines: list[PortalChargeLine] = []
-    rows = table_rows(html, "Account Balance Details")
-    if rows:
-        header = rows[0]
-        for row in rows[1:]:
-            cells = dict(zip(header, row, strict=False))
-            if not row or row[0].lower().startswith("total"):
-                continue
-            charge_type = cells.get("Charge Type") or ""
-            if not charge_type:
-                continue
-            lines.append(
-                PortalChargeLine(
-                    tax_year=_int(cells.get("Year")),
-                    period=cells.get("Period") or None,
-                    charge_type=charge_type,
-                    account_id=cells.get("Account ID") or None,
-                    due_on=_short_date(cells.get("Due Date")),
-                    charge=_money(cells.get("Charge Amt.")),
-                    discount=_money(cells.get("Discount")),
-                    interest=_money(cells.get("Interest")),
-                    fees=_money(cells.get("Other/Fees")),
-                    total=_money(cells.get("Total")),
-                )
-            )
+    paid = re.search(r"This account is paid in full as of\s*" + _LONG_DATE, _text(html), re.I)
+    paid_on = _long_date(paid.group(1)) if paid else None
+    lines = _balance_lines(html)
+    if paid_on and lines:
+        raise PortalDiscrepancy("The portal says paid in full and also lists open charges.")
     notes = [" ".join(row) for row in table_rows(html, "Notes") if any(row)]
     return PortalBalancePage(
-        borough_name=borough.group(1) if borough else None,
-        block=int(block_lot.group(1)) if block_lot else None,
-        lot=int(block_lot.group(2)) if block_lot else None,
-        balance_as_of=date.fromisoformat(as_of.group(1)) if as_of else None,
+        borough_name=borough,
+        block=block,
+        lot=lot,
+        balance_as_of=_iso_date(as_of.group(1)) if as_of else None,
         lines=lines,
-        paid_in_full_as_of=_long_date(paid.group(1)) if paid else None,
+        paid_in_full_as_of=paid_on,
         notes=[note for note in (" ".join(n.split()) for n in notes) if note],
     )
 
 
+def _balance_lines(html: str) -> list[PortalChargeLine]:
+    rows = _checked_rows(html, "Account Balance Details", _BALANCE_COLUMNS)
+    summary = _checked_rows(html, "Account Balance Summary", _SUMMARY_COLUMNS)
+    if rows is None and summary is None:
+        return []
+    if rows is None or summary is None:
+        raise PortalUnreadable("The portal's balance page is missing one of its tables.")
+    *charges, stated = rows or [{}]
+    if stated.get("Year") != "Total:":
+        raise PortalUnreadable("The portal's balance table has no total.")
+    lines = [_charge_line(cells) for cells in charges]
+    for column, field in _BALANCE_AMOUNTS.items():
+        if sum((getattr(line, field) for line in lines), Decimal(0)) != _money(stated[column]):
+            raise PortalDiscrepancy("The portal's charges don't add up to its total.")
+    if not summary or summary[-1]["Year"] != "Total:":
+        raise PortalUnreadable("The portal's balance summary has no total.")
+    if _money(summary[-1]["Total"]) != _money(stated["Total"]):
+        raise PortalDiscrepancy("The portal's balance tables have different totals.")
+    return lines
+
+
+def _charge_line(cells: dict[str, str]) -> PortalChargeLine:
+    if not cells["Charge Type"]:
+        raise PortalUnreadable("The portal lists a charge without saying what it is.")
+    line = PortalChargeLine(
+        tax_year=_year(cells["Year"]),
+        period=cells["Period"] or None,
+        charge_type=cells["Charge Type"],
+        account_id=cells["Account ID"] or None,
+        due_on=_short_date(cells["Due Date"]),
+        charge=_money(cells["Charge Amt."]),
+        # Blank here can only mean none: the row has to add up without it.
+        discount=_money(cells["Discount"] or "0"),
+        interest=_money(cells["Interest"] or "0"),
+        fees=_money(cells["Other/Fees"] or "0"),
+        total=_money(cells["Total"]),
+    )
+    if line.charge + line.discount + line.interest + line.fees != line.total:
+        raise PortalDiscrepancy("One of the portal's charges doesn't add up to its total.")
+    return line
+
+
 def parse_payments(html: str) -> tuple[list[PortalPayment], bool]:
-    """Each payment, newest first, and whether the page could be read as a payments page.
+    """Each payment, newest first, and whether the page is one that lists payments.
 
     The details table says what each payment paid, so it is preferred; the
-    summary table, one row per payment, is read when it is the only one.
+    summary table, one row per payment, is read when it is the only one. Raises
+    as ``parse_balance`` does when a table can't be read or doesn't add up.
     """
-    detail = table_rows(html, "Payment Details")
-    summary = table_rows(html, "Payments")
+    rows = _checked_rows(html, "Payment Details", _PAYMENT_DETAIL_COLUMNS)
+    if rows is None:
+        rows = _checked_rows(html, "Payments", _PAYMENT_COLUMNS)
+    if rows is None:
+        return [], "-- No Data --" in _text(html)
     payments: list[PortalPayment] = []
-    rows, header = (detail, detail[0]) if detail else (summary, summary[0] if summary else [])
-    for row in rows[1:]:
-        cells = dict(zip(header, row, strict=False))
-        credited = _short_date(cells.get("Payment Credited Date"))
-        paid_on = _short_date(cells.get("Payment Activity Date"))
-        if credited is None and paid_on is None:
-            continue
-        payments.append(
-            PortalPayment(
-                paid_on=paid_on,
-                credited_on=credited,
-                reference=cells.get("Payment #") or None,
-                charge_type=cells.get("Charge Type") or None,
-                payment_type=cells.get("Payment Type") or None,
-                account_id=cells.get("Account ID") or None,
-                tax_year=_int(cells.get("Year")),
-                period=cells.get("Period") or None,
-                amount=abs(_money(cells.get("Amount"))),
+    running = {"Total:": Decimal(0), "year": Decimal(0)}
+    for cells in rows:
+        amount = _money(cells["Amount"])
+        if "Total:" in cells.values():
+            stated, running["Total:"] = running["Total:"], Decimal(0)
+        elif re.fullmatch(r"\d{4} Total:", cells["Payment #"]):
+            stated, running["year"] = running["year"], Decimal(0)
+        else:
+            running = {name: total + amount for name, total in running.items()}
+            payments.append(
+                PortalPayment(
+                    paid_on=_short_date(cells["Payment Activity Date"]),
+                    credited_on=_short_date(cells["Payment Credited Date"]),
+                    reference=cells["Payment #"] or None,
+                    charge_type=cells.get("Charge Type") or None,
+                    payment_type=cells.get("Payment Type") or None,
+                    account_id=cells.get("Account ID") or None,
+                    tax_year=_year(cells.get("Year")),
+                    period=cells.get("Period") or None,
+                    amount=-amount,
+                )
             )
-        )
+            continue
+        if stated != amount:
+            raise PortalDiscrepancy("The portal's payments don't add up to its total.")
+    if running["Total:"] and running["year"]:
+        raise PortalUnreadable("The portal's payment table has no total.")
     payments.sort(key=lambda p: (p.paid_on or date.min, p.credited_on or date.min), reverse=True)
-    readable = bool(rows) or "-- No Data --" in _text(html)
-    return payments, readable
+    return payments, True
+
+
+def _checked_rows(
+    html: str, table_id: str, columns: tuple[str, ...]
+) -> list[dict[str, str]] | None:
+    """The table's rows by column name, None without the table; raises if it has changed."""
+    opened = re.findall(_TABLE_OPEN.format(re.escape(table_id)), html, re.I)
+    if not opened:
+        return None
+    rows = table_rows(html, table_id)
+    if len(opened) > 1 or not rows or tuple(rows[0]) != columns:
+        raise PortalUnreadable("One of the portal's tables isn't laid out as expected.")
+    if any(len(row) != len(columns) for row in rows):
+        raise PortalUnreadable("One of the portal's tables has an incomplete row.")
+    return [dict(zip(columns, row, strict=True)) for row in rows[1:]]
 
 
 def table_rows(html: str, table_id: str) -> list[list[str]]:
     """A datalet table's rows, by the table's id, as text cells."""
     match = re.search(
-        r"<table[^>]*\bid=[\"']" + re.escape(table_id) + r"[\"'][^>]*>(.*?)</table>",
+        _TABLE_OPEN.format(re.escape(table_id)) + r"(.*?)</table>",
         html,
         re.S | re.I,
     )
@@ -406,24 +634,35 @@ def _text(html: str) -> str:
     return " ".join(unescape(re.sub(r"<[^>]+>", " ", html)).split())
 
 
-def _money(value: str | None) -> Decimal:
-    text = (value or "").replace(",", "").replace("$", "").strip()
-    negative = text.startswith("(") and text.endswith(")")
+def _money(value: str) -> Decimal:
+    """An amount as the portal writes it. Blank or anything else raises; it is never zero."""
+    match = _AMOUNT.fullmatch(value.strip())
+    if not match:
+        raise PortalUnreadable("The portal shows an amount that can't be read.")
+    amount = Decimal(match["amount"].replace(",", ""))
+    return -amount if match["minus"] or match["open"] else amount
+
+
+def _year(value: str | None) -> int | None:
+    if not value:
+        return None
+    if not re.fullmatch(r"(?:19|20|21)\d\d", value):
+        raise PortalUnreadable("The portal shows a year that can't be read.")
+    return int(value)
+
+
+def _short_date(value: str) -> date | None:
+    if not value:
+        return None
     try:
-        amount = Decimal(text.strip("()") or "0")
-    except InvalidOperation:
-        return Decimal(0)
-    return -amount if negative else amount
+        return datetime.strptime(value, "%m/%d/%Y").date()
+    except ValueError:
+        raise PortalUnreadable("The portal shows a date that can't be read.") from None
 
 
-def _int(value: str | None) -> int | None:
-    text = (value or "").strip()
-    return int(text) if text.isdigit() else None
-
-
-def _short_date(value: str | None) -> date | None:
+def _iso_date(value: str) -> date | None:
     try:
-        return datetime.strptime((value or "").strip(), "%m/%d/%Y").date()
+        return date.fromisoformat(value)
     except ValueError:
         return None
 

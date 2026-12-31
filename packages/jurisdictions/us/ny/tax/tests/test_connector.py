@@ -7,6 +7,7 @@ import unittest
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
 from nyc_fakes import (
     FakeGeoSearch,
@@ -30,6 +31,7 @@ from titlemcp_us_ny_tax.toolsets import TOOL_NAME, NewYorkCityTaxToolset
 
 from title_mcp.domain.models import Jurisdiction, OrderRef, WorkflowKind, WorkflowRequest
 from title_mcp.domain.tax import PropertyTaxQuery
+from title_mcp.observability import SourceMonitor
 from title_mcp.settings import TitleMCPSettings
 from title_mcp.sources import PropertyTaxSource, SourceKind, SourceQuery, SourceResultStatus
 
@@ -69,6 +71,7 @@ def connector(
     open_data: FakeOpenData | None = None,
     geo: FakeGeoSearch | None = None,
     enabled: bool = True,
+    monitor: SourceMonitor | None = None,
 ) -> NewYorkCityTaxConnector:
     return NewYorkCityTaxConnector(
         settings=TitleMCPSettings(nyc_dof_portal_enabled=enabled),
@@ -80,6 +83,7 @@ def connector(
         ).client(),
         geosearch=(geo or FakeGeoSearch()).client(),
         portal=portal,
+        monitor=monitor or SourceMonitor(environment="test"),
         today=lambda: TODAY,
     )
 
@@ -165,12 +169,15 @@ class FeasibilityCaseTests(unittest.IsolatedAsyncioTestCase):
             "3999910012",
         )
 
+        # One snapshot charge isn't on the portal and no payment covers it.
+        self.assertIs(result.status, SourceResultStatus.PARTIAL)
         self.assertEqual(record["status"], "past_due")
-        total = money(record["total_balance"])
-        self.assertEqual(total, Decimal("899348.07"))
-        past_due, upcoming = money(record["past_due_balance"]), money(record["upcoming_balance"])
-        self.assertGreater(past_due, 0)
-        self.assertEqual(past_due + upcoming, total)
+        self.assertIsNone(record["total_balance"])
+        self.assertIsNone(record["past_due_balance"])
+        self.assertEqual(record["source_specific"]["portal_stated_total"], "899348.07")
+        [missing] = [c for c in record["other_charges"] if c["balance"] is None]
+        self.assertIn("account 90999", missing["label"])
+        self.assertIsNone(missing["paid"])
         interest = sum(
             money(i["interest"]) or 0 for y in record["years"] for i in y["installments"]
         ) + sum(money(c["interest"]) or 0 for c in record["other_charges"])
@@ -180,8 +187,9 @@ class FeasibilityCaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(interest, Decimal("320759.14"))
         self.assertEqual(fees, Decimal("25434.47"))
         self.assertEqual(record["payments"], [])
-        self.assertEqual(record["source_specific"]["paid_since_snapshot"], 1)
-        self.assertGreaterEqual(record["source_specific"]["billed_since_snapshot"], 1)
+        self.assertEqual(record["source_specific"]["unresolved_charges"], 1)
+        self.assertEqual(record["source_specific"]["settled_since_snapshot"], 0)
+        self.assertGreaterEqual(record["source_specific"]["portal_only_charges"], 1)
         self.assertTrue(any("payoff to the closing date" in note for note in record["notes"]))
 
     async def test_upcoming_quarters_with_an_early_payment_discount(self) -> None:
@@ -219,7 +227,7 @@ class FeasibilityCaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(money(record["past_due_balance"]), Decimal("0"))
         self.assertEqual(money(record["upcoming_balance"]), Decimal("0"))
         # The snapshot still had the January half open; it was paid in November.
-        self.assertEqual(record["source_specific"]["paid_since_snapshot"], 1)
+        self.assertEqual(record["source_specific"]["settled_since_snapshot"], 1)
         self.assertEqual(record["last_payment_on"], "2026-11-17")
         newest = record["payments"][0]
         self.assertEqual((newest["paid_on"], newest["credited_on"]), ("2026-11-17", "2027-01-01"))
@@ -273,14 +281,14 @@ class NeverZeroWhenUnsureTests(unittest.IsolatedAsyncioTestCase):
         result, record = await read(c, QUEENS, "4999930056")
 
         self.assertEqual(portal.lookups, 0)
-        self.assertIs(result.status, SourceResultStatus.SUCCEEDED)
+        self.assertIs(result.status, SourceResultStatus.PARTIAL)
         self.assertEqual(record["status"], "unknown")
         self.assertIsNone(record["total_balance"])
         self.assertIsNone(record["past_due_balance"])
         self.assertEqual(record["source"]["data_as_of"], "2026-11-15")
         self.assertEqual(record["source"]["refreshed"], "quarterly")
         self.assertTrue(any("quarterly snapshot" in note for note in record["notes"]))
-        self.assertTrue(any("isn't enabled" in note for note in record["notes"]))
+        self.assertTrue(any("switched off" in note for note in record["notes"]))
 
     async def test_the_snapshot_alone_still_shows_what_it_had_owed(self) -> None:
         _, record = await read(connector(enabled=False), QUEENS, "4999930056")
@@ -323,12 +331,21 @@ class FailureTests(unittest.IsolatedAsyncioTestCase):
             connector(
                 portal=FakePortal(PortalAccount(found=False, data_current_as_of=DATA_CURRENT))
             ),
-            BROOKLYN,
-            "3999910012",
+            STATEN_ISLAND,
+            "5999940078",
         )
 
         self.assertIs(result.status, SourceResultStatus.NO_RESULTS)
         self.assertEqual(record["status"], "parcel_not_found")
+
+    async def test_a_lot_only_the_snapshot_has_is_not_called_not_found(self) -> None:
+        result, record = await read(
+            connector(portal=FakePortal(PortalAccount(found=False))), BROOKLYN, "3999910012"
+        )
+
+        self.assertIs(result.status, SourceResultStatus.PARTIAL)
+        self.assertEqual(record["source_specific"]["balance_basis"], "quarterly_snapshot")
+        self.assertTrue(any("no record of this lot" in w for w in result.warnings))
 
     async def test_a_lot_no_city_record_has_is_not_read(self) -> None:
         portal = FakePortal(account("balance_paid_in_full.html"))
@@ -541,8 +558,10 @@ class RoutingAndContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(c.supports(Jurisdiction(state="NJ", county="Kings County")))
         self.assertFalse(c.supports(BROOKLYN, SourceKind.COUNTY_RECORDER))
 
-    def test_the_portal_is_off_unless_switched_on(self) -> None:
-        self.assertFalse(TitleMCPSettings().nyc_dof_portal_enabled)
+    def test_the_portal_is_on_unless_switched_off(self) -> None:
+        self.assertTrue(TitleMCPSettings(_env_file=None).nyc_dof_portal_enabled)
+        with patch.dict("os.environ", {"TITLE_MCP_NYC_DOF_PORTAL_ENABLED": "false"}):
+            self.assertFalse(TitleMCPSettings(_env_file=None).nyc_dof_portal_enabled)
         self.assertFalse(connector(enabled=False).portal_enabled)
 
     def test_manifest_matches_package_readiness_file(self) -> None:

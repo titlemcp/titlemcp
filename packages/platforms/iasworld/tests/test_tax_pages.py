@@ -9,7 +9,13 @@ from urllib.error import URLError
 from urllib.parse import parse_qs, urlparse
 
 from title_mcp.domain.models import Jurisdiction
-from title_mcp.domain.tax import PropertyTaxQuery, TaxStatus, tax_status
+from title_mcp.domain.tax import (
+    PropertyTaxQuery,
+    TaxStatus,
+    balances_by_due_date,
+    tax_status,
+    total_balance,
+)
 from title_mcp.sources import SourceResultStatus
 from titlemcp_platform_iasworld import (
     AuditorSearchMode,
@@ -409,6 +415,13 @@ class BalanceDueTests(unittest.TestCase):
         self.assertIs(tax_status(self.parcel, date(2026, 3, 1)), TaxStatus.DUE)
         self.assertIs(tax_status(self.parcel, TODAY), TaxStatus.PAST_DUE)
 
+    def test_the_total_and_its_due_date_split(self) -> None:
+        self.assertEqual(total_balance(self.parcel), Decimal("1140.00"))
+        self.assertEqual(balances_by_due_date(self.parcel, TODAY), (Decimal("1140.00"), 0))
+        self.assertEqual(
+            balances_by_due_date(self.parcel, date(2026, 3, 1)), (0, Decimal("1140.00"))
+        )
+
     def test_the_hit_supplies_the_address_and_the_county_its_quote_date(self) -> None:
         self.assertEqual(self.parcel.property_address, "100 EXAMPLE AVE NE")
         self.assertIn("$1,140.00 due, good through 31-OCT-2026", " ".join(self.parcel.notes))
@@ -437,6 +450,12 @@ class CountyReceivableTests(unittest.TestCase):
 
         self.assertEqual((prior.paid, prior.balance), (Decimal("1127.00"), Decimal("0.00")))
         self.assertEqual(prior.notes, ["Paid with a $23.00 discount."])
+
+    def test_the_total_and_its_due_date_split(self) -> None:
+        parcel = self._parcel()
+
+        self.assertEqual(total_balance(parcel), Decimal("1320.00"))
+        self.assertEqual(balances_by_due_date(parcel, TODAY), (Decimal("1320.00"), 0))
 
     def test_the_county_notes_and_footer_date_are_kept(self) -> None:
         parcel = self._parcel()

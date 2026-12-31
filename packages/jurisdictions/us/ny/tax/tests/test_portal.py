@@ -16,8 +16,12 @@ from titlemcp_us_ny_tax.portal import (
     USER_AGENT,
     PortalBlocked,
     PortalClient,
+    PortalDiscrepancy,
     PortalError,
     PortalMismatch,
+    PortalPaused,
+    PortalThrottled,
+    PortalUnreadable,
     form_fields,
     parse_balance,
     parse_data_current,
@@ -167,7 +171,10 @@ class _Opener:
         balance: str = "esb_balance.html",
         payments: str = "esb_payhist.html",
         refuse: int | None = None,
+        refuse_payments: int | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
+        self.refuse_payments, self.headers = refuse_payments, headers or {}
         self.requests: list[tuple[str, dict[str, list[str]] | None, dict[str, str]]] = []
         self.agreed = False
         self.result, self.balance, self.payments, self.refuse = result, balance, payments, refuse
@@ -177,7 +184,7 @@ class _Opener:
         data = parse_qs(request.data.decode(), keep_blank_values=True) if request.data else None
         self.requests.append((url, data, dict(request.header_items())))
         if self.refuse:
-            raise HTTPError(url, self.refuse, "refused", {}, None)
+            raise HTTPError(url, self.refuse, "refused", self.headers, None)
         if url.startswith(self.DISCLAIMER):
             self.agreed = data is not None and "btAgree" in data
             return _Response("<form><input name='x' value='1'></form>", SEARCH_URL)
@@ -194,6 +201,8 @@ class _Opener:
         if url == BALANCE_URL.format(s="0", i="1"):
             return _Response(page(self.balance), url)
         if url == PAYMENTS_URL.format(s="0", i="1"):
+            if self.refuse_payments:
+                raise HTTPError(url, self.refuse_payments, "refused", self.headers, None)
             return _Response(page(self.payments), url)
         raise AssertionError(f"unexpected request to {url}")
 
@@ -297,6 +306,184 @@ class PortalClientTests(unittest.TestCase):
         opener.open = open_with_listing
         with self.assertRaises(PortalError):
             self.client(opener).account(ESB)
+
+
+class SafetyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.clock = _Clock()
+
+    def client(self, opener: _Opener, **options) -> PortalClient:
+        return PortalClient(opener=opener, clock=self.clock, sleep=self.clock.sleep, **options)
+
+    def test_a_payments_failure_keeps_the_verified_balance(self) -> None:
+        for opener, code in (
+            (_Opener(refuse_payments=500), "portal_unavailable"),
+            (_Opener(payments="payhist_semiannual.html"), "wrong_lot_returned"),
+            (_Opener(payments="esb_datalet.html"), "unexpected_page"),
+        ):
+            with self.subTest(code=code):
+                account = self.client(opener).account(ESB)
+                self.assertEqual(account.payments_error, code)
+                self.assertFalse(account.payments_read)
+                self.assertEqual(account.payments, [])
+                self.assertEqual(
+                    sum(line.total for line in account.balance.lines), Decimal("27293330.76")
+                )
+
+    def test_a_block_on_the_payments_page_stops_the_next_lookup(self) -> None:
+        opener = _Opener(refuse_payments=403)
+        client = self.client(opener)
+        self.assertEqual(client.account(ESB).payments_error, "portal_blocked")
+        sent = len(opener.requests)
+
+        with self.assertRaises(PortalPaused):
+            client.account(ESB)
+        self.assertEqual(len(opener.requests), sent)
+
+    def test_a_retry_after_is_waited_out(self) -> None:
+        opener = _Opener(refuse=429, headers={"Retry-After": "900"})
+        client = self.client(opener)
+        with self.assertRaises(PortalThrottled):
+            client.account(ESB)
+        opener.refuse = None
+
+        self.clock.now += 899
+        with self.assertRaises(PortalPaused):
+            client.account(ESB)
+        self.assertEqual(len(opener.requests), 1)
+        self.clock.now += 2
+        self.assertTrue(client.account(ESB).found)
+        self.assertEqual(client.gate.state, "closed")
+
+    def test_a_block_stops_requests_for_the_block_period(self) -> None:
+        opener = _Opener(refuse=403)
+        client = self.client(opener, block_seconds=3600)
+        with self.assertRaises(PortalBlocked):
+            client.account(ESB)
+
+        self.clock.now += 3500
+        with self.assertRaises(PortalPaused):
+            client.account(ESB)
+        self.assertEqual(len(opener.requests), 1)
+
+    def test_a_repeated_lookup_reuses_the_reading_for_a_while(self) -> None:
+        opener = _Opener()
+        client = self.client(opener, reuse_seconds=600)
+        first = client.account(ESB)
+        sent = len(opener.requests)
+
+        self.assertEqual(client.account(ESB).read_at, first.read_at)
+        self.assertEqual(len(opener.requests), sent)
+        self.clock.now += 601
+        client.account(ESB)
+        self.assertGreater(len(opener.requests), sent)
+
+    def test_a_page_with_neither_charges_nor_paid_in_full_is_refused(self) -> None:
+        opener = _Opener()
+        original = opener.open
+        header = "<td>Borough: MANHATTAN</td><td>Block: 835 Lot: 41</td>"
+
+        def open_empty(request, timeout=None):
+            if "account_balance" in request.full_url:
+                return _Response(header, request.full_url)
+            return original(request, timeout)
+
+        opener.open = open_empty
+        with self.assertRaises(PortalUnreadable):
+            self.client(opener).account(ESB)
+
+
+class ChangedPageTests(unittest.TestCase):
+    """A page that isn't as expected raises; it is never read as less owed."""
+
+    def edited(self, *changes: tuple[str, str], name: str = "balance_charge_only.html") -> str:
+        html = page(name)
+        for old, new in changes:
+            self.assertIn(old, html)
+            html = html.replace(old, new)
+        return html
+
+    def test_missing_or_malformed_money_is_an_error_never_zero(self) -> None:
+        for value in ("", "N/A", "NaN", "Infinity", "1,52.23", "1.528,23", "--"):
+            with self.subTest(value=value), self.assertRaises(PortalUnreadable):
+                parse_balance(self.edited((">1,528.23<", f">{value}<")))
+
+    def test_a_blank_optional_amount_is_none_when_the_row_adds_up(self) -> None:
+        html = page("balance_charge_only.html")
+        # Only the charge's own row: a total has to be stated.
+        start = html.index(">SWALK<")
+        end = html.index("</tr>", start)
+        row = html[start:end].replace(">0.00<", "><")
+
+        [charge] = parse_balance(html[:start] + row + html[end:]).lines
+
+        self.assertEqual((charge.discount, charge.fees), (0, 0))
+        self.assertEqual(charge.total, Decimal("12688.32"))
+
+    def test_a_blank_interest_that_leaves_the_row_short_is_an_error(self) -> None:
+        with self.assertRaises(PortalDiscrepancy):
+            parse_balance(self.edited((">11,160.09<", "><")))
+
+    def test_amounts_that_do_not_reach_the_total_are_an_error(self) -> None:
+        html = page("balance_charge_only.html")
+        place = html.rindex(">12,688.32<")
+        with self.assertRaises(PortalDiscrepancy):
+            parse_balance(html[:place] + ">12,688.33<" + html[place + len(">12,688.32<") :])
+
+    def test_a_renamed_column_is_an_error(self) -> None:
+        with self.assertRaises(PortalUnreadable):
+            parse_balance(self.edited((">Charge Amt.<", ">Amount Due<")))
+
+    def test_a_missing_or_cut_off_table_is_an_error(self) -> None:
+        html = page("balance_overdue.html")
+        for name, changed in (
+            ("renamed", html.replace("id='Account Balance Details'", "id='Details'")),
+            ("cut off", html[: html.index("Account Balance Details") + 4000]),
+            ("no total", html.replace(">Total:<", "><")),
+            ("short row", html.replace(">HZAD</td>", ">HZAD", 1)),
+        ):
+            with self.subTest(name=name), self.assertRaises(PortalUnreadable):
+                parse_balance(changed)
+
+    def test_a_date_or_year_that_cannot_be_read_is_an_error(self) -> None:
+        for old, new in ((">04/01/2015<", ">13/45/2015<"), (">2015<", ">20l5<")):
+            with self.subTest(new=new), self.assertRaises(PortalUnreadable):
+                parse_balance(self.edited((old, new)))
+
+    def test_paid_in_full_beside_open_charges_is_an_error(self) -> None:
+        with self.assertRaises(PortalDiscrepancy):
+            parse_balance(
+                self.edited(
+                    (
+                        "Payments made today are not reflected in the balances above.",
+                        "This account is paid in full as of December 30, 2026.",
+                    )
+                )
+            )
+
+    def test_paid_in_full_only_counts_as_the_portals_own_sentence(self) -> None:
+        html = self.edited(
+            ("This account is paid in full as of", "Once paid in full as of"),
+            name="balance_paid_in_full.html",
+        )
+        self.assertFalse(parse_balance(html).shows_account)
+
+    def test_payments_that_do_not_reach_their_total_are_an_error(self) -> None:
+        html = page("payhist_quarterly.html")
+        self.assertIn(">-7,464.71<", html)
+        with self.assertRaises(PortalDiscrepancy):
+            parse_payments(html.replace(">-7,464.71<", ">-7,464.70<"))
+
+    def test_a_reversal_is_not_a_payment(self) -> None:
+        html = page("payhist_quarterly.html")
+        start = html.index("id='Payment Details'")
+        before, last, after = html[start:].rpartition(">-736.46<")
+        self.assertTrue(last)
+        details = before + ">736.46<" + after.replace(">-7,464.71<", ">-5,991.79<")
+
+        payments, _ = parse_payments(html[:start] + details)
+
+        self.assertEqual(payments[-1].amount, Decimal("-736.46"))
 
 
 class HelperTests(unittest.TestCase):

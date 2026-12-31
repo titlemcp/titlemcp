@@ -1,7 +1,7 @@
 [project]
 name = "titlemcp-us-ny-tax"
 version = "0.1.0"
-description = "New York City property tax for TitleMCP, from NYC Finance's open data and, with permission, its public access portal."
+description = "New York City property tax for TitleMCP, from NYC Finance's public access portal and open data."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

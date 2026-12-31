@@ -21,17 +21,37 @@ by the Department of Environmental Protection and are not included.
 | [NYC GeoSearch](https://geosearch.planninglabs.nyc/) | An address's tax lot (BBL) | Nothing |
 | NYC Open Data [Property Charges Balance](https://data.cityofnewyork.us/d/scjx-j6np) | Every charge for the current periods: billed, collected, interest, discount and balance, as of a quarterly snapshot | Nothing |
 | NYC Open Data [PLUTO](https://data.cityofnewyork.us/d/64uk-42ks) and [Condominium Units](https://data.cityofnewyork.us/d/eguu-7ie3) | Whether a lot is a condominium or a cooperative, and each condominium unit's own lot | Nothing |
-| [Property Tax Public Access portal](https://a836-pts-access.nyc.gov/care/) | Today's open charges with interest and fees, "paid in full" when nothing is open, and the payment history | `TITLE_MCP_NYC_DOF_PORTAL_ENABLED=true`, and the City's permission |
+| [Property Tax Public Access portal](https://a836-pts-access.nyc.gov/care/) | Today's open charges with interest and fees, "paid in full" when nothing is open, and the payment history | Nothing. On by default |
 
-**The portal is off by default.** Reading it from a server needs NYC Finance's
-permission, and the portal asks each session to agree to its disclaimer, which
-the client does. Until the permission is confirmed, leave it off. With it off,
-answers come from the quarterly snapshot alone and say so.
+**The portal is the source for what is owed now.** The snapshot adds what was
+billed and collected, is compared with the portal, and stands in when the portal
+can't be read. An answer from the snapshot alone is `partial` and says it isn't
+live.
 
-The portal client sends only the borough, block and lot. It names itself as
-TitleMCP in its user agent, makes one request at a time with a pause between
-them (`TITLE_MCP_NYC_DOF_PORTAL_MIN_INTERVAL_SECONDS`, one second by default), and
-stops at the first challenge, block or refusal instead of working around it.
+**To stop live lookups,** set `TITLE_MCP_NYC_DOF_PORTAL_ENABLED=false` and restart
+the server. No request is then sent to the portal.
+
+The portal shows a disclaimer once per session, saying its data may not be up to
+date and is for information only; the client agrees to it. The client sends only
+the borough, block and lot and names itself as TitleMCP. CityPay, the payment
+site, is a separate website and is never contacted.
+
+### Limits on requests
+
+One portal client serves every connector in a server process:
+
+- one lot at a time, at least a second between requests, and a lookup waits at
+  most a minute for its turn;
+- a lot read in the last ten minutes isn't asked for again;
+- a `Retry-After` is waited out, and an HTTP 429 without one stops requests for
+  five minutes;
+- a CAPTCHA, an HTTP 401 or 403, or a block page stops requests for an hour. It is
+  never worked around;
+- five failures in a row open the circuit breaker for five minutes. The next
+  lookup is then a trial.
+
+NYC Open Data and GeoSearch have the same breaker and at most four requests at
+once each. The limits are per process: several servers multiply them.
 
 ## The order's lot first
 
@@ -104,16 +124,56 @@ with the outcome, the candidate lots and the reason.
   made, the due date it was credited to and what it paid. `last_payment_on` is
   the newest.
 - **Dates.** `source.data_as_of` is the portal's "Data Current as of" date, or
-  the snapshot's date when the portal is off.
+  the snapshot's date when only the snapshot was read. `metadata.freshness` is in
+  every answer: `balance_basis` (`live_portal` or `quarterly_snapshot`), when the
+  portal was read, and each source's date. Each installment and charge has its own
+  `balance_source`.
 
 **Nothing owed is `paid` only when the portal says the account is paid in
 full.** From the snapshot alone, from a portal page that lists no charges
 without saying so, or for a building's bill, nothing owed is `unknown` and
 `total_balance` is left empty rather than zero.
 
-When the portal and the snapshot disagree, the portal wins:
-- a charge the snapshot had open that the portal no longer lists was paid since;
-- a charge only the portal lists was billed after the snapshot.
+**A page has to check out before it is used.** The lot in its header, the column
+names, each row's arithmetic and the page's own totals are all checked. A blank,
+malformed or changed page is an error, never a zero.
+
+**A charge missing from the portal isn't assumed paid.** When the snapshot had a
+charge open and the portal doesn't list it:
+
+- it is settled when the portal's payments cover it, or when the portal says the
+  account is paid in full and the payments don't contradict that. A payment up to
+  1% short covers a charge, for the early-payment discount. A charge with no
+  account number needs the only agency payment of exactly its amount, year and
+  period;
+- otherwise it may have been cancelled, adjusted or recorded differently. Its
+  balance is left unknown, `total_balance` is empty and the answer is `partial`.
+  `source_specific.portal_stated_total` still gives the portal's own total.
+
+**An unknown amount makes the total unknown.** `total_balance`,
+`past_due_balance` and `upcoming_balance` are left empty rather than leaving
+something out.
+
+**If only the payment history fails,** the checked balance is returned, without
+payments, as `partial`.
+
+## Alerts and counts
+
+What goes wrong is reported by a stable code to the server's source monitor,
+which logs it and, with `TITLE_MCP_ALERT_WEBHOOK_URL`, posts it. See
+[CONFIGURATION](../../../../../../docs/CONFIGURATION.md#source-alerts). No alert or
+log line holds an address, lot, owner, amount, cookie or page content; use its
+correlation ID, which is also the answer's `metadata.correlation_id`.
+
+- **Critical, sent at once:** `wrong_lot_returned`, `totals_do_not_reconcile`,
+  `possible_false_paid`, `unexpected_page`, `portal_blocked`,
+  `portal_rate_limited` (a second 429 in a row), `circuit_open`,
+  `no_source_answered`, `lookup_error`.
+- **Warning, sent together:** `portal_unavailable`, `portal_throttled`,
+  `portal_busy`, `payments_unavailable`, `snapshot_fallback`,
+  `open_data_unavailable`, `unmatched_charges`, `malformed_values`,
+  `snapshot_does_not_add_up`, `missing_source_date`, `stale_data`,
+  `ambiguous_property`, `unsure_rate_high`.
 
 ## Install
 
@@ -132,5 +192,6 @@ The tests use fixtures and no network. The portal pages are rebuilt from real
 pages read in a 30-lot feasibility study: the markup is the portal's, but every
 address, borough, block, lot, account and payment number is invented, on blocks
 that don't exist, and every amount is rescaled with the totals recomputed. The
-Empire State Building's pages and open data rows are kept as read; they are a
-public example.
+Empire State Building's pages and open data rows are kept as read, as a public
+example, except that its payment history is cut to 24 rows with the totals
+recomputed for them.

@@ -23,7 +23,7 @@ fixtures = true
 integration_tests = true
 no_live_credentials = true
 pypi_metadata = true
-# Not yet: the portal needs the City's permission before this is published.
+# Set by the maintainer who reviews the package.
 reviewer_approved = false
 
 [release]

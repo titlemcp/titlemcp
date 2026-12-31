@@ -263,9 +263,9 @@ python samples/nyc_property_tax_ollama/ollama_client.py --address "<house number
 
 Needs `packages/jurisdictions/us/ny/tax` installed. No credentials are needed.
 The default address is invented and comes back `no_results`, with an address
-resolution of `not_found`. NYC Finance's portal is read only when
-`TITLE_MCP_NYC_DOF_PORTAL_ENABLED=true`; without it, the answer comes from the
-city's quarterly open-data snapshot and a zero is reported as `unknown`.
+resolution of `not_found`. A real address is read from NYC Finance's portal. With
+`TITLE_MCP_NYC_DOF_PORTAL_ENABLED=false`, the answer comes from the city's
+quarterly open-data snapshot and a zero is reported as `unknown`.
 
 ## Municipal Lien Directory
 

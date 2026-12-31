@@ -49,7 +49,12 @@ class NewYorkCityTaxToolset:
             billed with the tax, payments, total_balance, past_due_balance and
             upcoming_balance, and source.data_as_of. Its status is paid, due,
             past_due, unknown or parcel_not_found; nothing owed is only "paid"
-            when NYC Finance's portal says so. When the address doesn't name one
+            when NYC Finance's portal says so. A status of partial means the
+            answer is incomplete: read the warnings. metadata.freshness says
+            whether the balances are live (live_portal) or from an older
+            quarterly_snapshot, and each source's date; never call snapshot
+            balances current. An empty total_balance means the total isn't
+            known, not that nothing is owed. When the address doesn't name one
             lot, records[0] is instead a title_mcp.nyc_parcel_resolution record
             saying why (ambiguous, not_found, needs_unit, unit_not_found,
             lot_not_current) and listing any candidate lots; no other property

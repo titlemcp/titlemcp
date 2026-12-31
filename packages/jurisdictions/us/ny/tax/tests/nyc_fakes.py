@@ -92,14 +92,15 @@ class FakeOpenData:
                 value = f"{self.extract.isoformat()}T00:00:00.000" if self.extract else None
                 return [{"extract": value}] if value else [{}]
             lot = where.split("parid='")[1].split("'")[0]
-            if "max(taxyear)" in params.get("$select", ""):
+            if "max(prioryear)" in params.get("$select", ""):
                 years = [
-                    int(row["taxyear"])
+                    int(_charge_year(row))
                     for row in self.charges.get(lot, []) + self.history.get(lot, [])
-                    if row.get("code") == "CHG" and str(row.get("taxyear") or "").isdigit()
+                    if row.get("code") == "CHG" and _charge_year(row).isdigit()
                 ]
                 return [{"tax_year": str(max(years))}] if years else [{}]
-            return self.charges.get(lot, [])
+            rows = [{"parid": lot, **row} for row in self.charges.get(lot, [])]
+            return _page(rows, params)
         if "64uk-42ks" in url:
             lot = where.split("bbl='")[1].split("'")[0]
             return [self.pluto[lot]] if lot in self.pluto else []
@@ -108,11 +109,21 @@ class FakeOpenData:
             return [u for u in self.units if u["unit_bbl"].split(".")[0] == lot][:1]
         if "eguu-7ie3" in url:
             number = where.split("condo_number='")[1].split("'")[0]
-            return [u for u in self.units if u["condo_number"] == number]
+            return _page([u for u in self.units if u["condo_number"] == number], params)
         raise AssertionError(f"unexpected dataset in {url}")
 
     def client(self) -> OpenDataClient:
         return OpenDataClient(fetch=self)
+
+
+def _charge_year(row: dict[str, Any]) -> str:
+    return str(row.get("prioryear") or row.get("taxyear") or "")
+
+
+def _page(rows: list[dict[str, Any]], params: dict[str, str]) -> list[dict[str, Any]]:
+    """The rows Socrata would send: 1,000 unless asked for more, from the offset."""
+    start = int(params.get("$offset", 0))
+    return rows[start : start + int(params.get("$limit", 1000))]
 
 
 class FakePortal(PortalClient):

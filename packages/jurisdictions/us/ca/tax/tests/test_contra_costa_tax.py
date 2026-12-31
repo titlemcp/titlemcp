@@ -15,7 +15,13 @@ from titlemcp_us_ca_tax.manifest import capability_manifest
 from titlemcp_us_ca_tax.mapping import apn_digits, tax_parcel
 
 from title_mcp.domain.models import Jurisdiction, OrderRef, WorkflowKind, WorkflowRequest
-from title_mcp.domain.tax import PropertyTaxQuery, TaxStatus, tax_status
+from title_mcp.domain.tax import (
+    PropertyTaxQuery,
+    TaxStatus,
+    balances_by_due_date,
+    tax_status,
+    total_balance,
+)
 from title_mcp.sources import PropertyTaxSource, SourceKind, SourceQuery, SourceResultStatus
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
@@ -162,6 +168,25 @@ class MappingTests(unittest.TestCase):
         self.assertIn("10/05/2026", notes)
         self.assertIn("delinquent after November 30, 2026", notes)
 
+    def test_status_total_and_due_date_split_of_each_sample(self) -> None:
+        expected = (
+            ("9990100011", ("due", "6200.00", "0.00", "6200.00")),
+            ("9990100022", ("past_due", "2210.00", "2210.00", "0.00")),
+            ("9990100033", ("past_due", "11012.55", None, None)),
+            ("9990100044", ("unknown", None, None, None)),
+            ("9990100055", ("unknown", None, None, None)),
+            ("9990100066", ("due", "7480.00", None, None)),
+        )
+        for sample, (status, total, past_due, upcoming) in expected:
+            parcel = tax_parcel(LOOKUPS[sample])
+            with self.subTest(parcel=parcel.parcel_id):
+                self.assertEqual(tax_status(parcel, LOOKUP_DAY), status)
+                self.assertEqual(_text(total_balance(parcel)), total)
+                self.assertEqual(
+                    tuple(_text(part) for part in balances_by_due_date(parcel, LOOKUP_DAY)),
+                    (past_due, upcoming),
+                )
+
     def test_a_delinquent_supplemental_bill_joins_its_year(self) -> None:
         payload = json.loads(json.dumps(LOOKUPS["9990100066"]))
         payload["installments"][2]["isDelinquent"] = True
@@ -172,6 +197,10 @@ class MappingTests(unittest.TestCase):
         supplemental_year = next(year for year in parcel.years if year.tax_year == 2025)
         self.assertTrue(supplemental_year.delinquent)
         self.assertIs(tax_status(parcel, LOOKUP_DAY), TaxStatus.PAST_DUE)
+
+
+def _text(amount: Decimal | None) -> str | None:
+    return None if amount is None else f"{amount:.2f}"
 
 
 class _FakeLookup:

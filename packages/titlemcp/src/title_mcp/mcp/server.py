@@ -14,7 +14,7 @@ from starlette.responses import JSONResponse
 from title_mcp.domain.models import WorkflowKind
 from title_mcp.mcp.tool_catalog import register_core_tools
 from title_mcp.mcp.toolsets import register_entry_point_toolsets
-from title_mcp.observability import configure_logging
+from title_mcp.observability import configure_logging, get_source_monitor
 from title_mcp.platform import TitleMCPPlatform
 from title_mcp.settings import TitleMCPSettings, get_settings, secret_value
 
@@ -185,7 +185,9 @@ def _public_runtime_settings(settings: TitleMCPSettings) -> dict[str, Any]:
                 settings.pacer_username and secret_value(settings.pacer_password)
             ),
             "aws_textract": bool(settings.aws_region and settings.textract_s3_bucket),
+            "source_alerts": bool(secret_value(settings.alert_webhook_url)),
         },
+        "source_monitoring": get_source_monitor(settings).snapshot(),
         "background_worker_concurrency": settings.background_worker_concurrency,
         "default_human_review_required": settings.default_human_review_required,
     }

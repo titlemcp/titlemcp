@@ -50,6 +50,8 @@ class TaxInstallment(BaseModel):
     #: An early-payment discount taken off the installment.
     discount: Decimal | None = None
     balance: Decimal | None = None
+    #: Which source the balance is from, where a connector reads more than one.
+    balance_source: str | None = None
 
 
 class TaxYear(BaseModel):
@@ -82,6 +84,8 @@ class TaxCharge(BaseModel):
     interest: Decimal | None = None
     fees: Decimal | None = None
     balance: Decimal | None = None
+    #: Which source the balance is from, where a connector reads more than one.
+    balance_source: str | None = None
 
 
 class TaxPayment(BaseModel):
@@ -93,7 +97,7 @@ class TaxPayment(BaseModel):
     paid_on: date | None = None
     #: The day the collector credits it to, which can be a later due date.
     credited_on: date | None = None
-    #: The amount paid, as a positive number.
+    #: The amount paid, as a positive number; negative when a payment was reversed.
     amount: Decimal
     #: What it paid, in the collector's words, such as a tax or a charge's name.
     applies_to: str | None = None
@@ -168,7 +172,7 @@ class PropertyTaxStatusRecord(BaseModel):
     other_charges: list[TaxCharge] = Field(default_factory=list)
     payments: list[TaxPayment] = Field(default_factory=list)
     #: Everything still owed across the years and charges shown. None when it
-    #: can't be told, which is never reported as zero.
+    #: can't be told, as when any one balance is unknown; never reported as zero.
     total_balance: Decimal | None = None
     #: What is owed after its due date, and what is owed but not yet due, where
     #: every amount owed has a due date.
@@ -181,17 +185,34 @@ class PropertyTaxStatusRecord(BaseModel):
     source_specific: dict[str, Any] = Field(default_factory=dict)
 
 
+def unknown_balances(parcel: TaxParcel) -> int:
+    """How many years and charges the collector shows without a balance."""
+    return sum(year.balance is None for year in parcel.years) + sum(
+        charge.balance is None for charge in parcel.other_charges
+    )
+
+
 def tax_status(parcel: TaxParcel, today: date) -> TaxStatus:
-    """Paid, due or past due, judged only from the balances and dates shown."""
-    owed_years = [year for year in parcel.years if (year.balance or 0) > 0]
+    """Paid, due or past due, judged only from the balances and dates shown.
+
+    One unknown balance is enough to keep a parcel from being paid."""
+    owed_years = [
+        year
+        for year in parcel.years
+        if (year.balance or 0) > 0
+        # An installment known to be owed counts even when the year's sum isn't known.
+        or (year.balance is None and any((i.balance or 0) > 0 for i in year.installments))
+    ]
     owed_charges = [charge for charge in parcel.other_charges if (charge.balance or 0) > 0]
     known = [year.balance for year in parcel.years if year.balance is not None] + [
         charge.balance for charge in parcel.other_charges if charge.balance is not None
     ]
-    if not known:
+    if not known and not owed_years:
         return TaxStatus.UNKNOWN
     if not owed_years and not owed_charges:
-        return TaxStatus.PAID if parcel.confirms_nothing_owed else TaxStatus.UNKNOWN
+        if unknown_balances(parcel) or not parcel.confirms_nothing_owed:
+            return TaxStatus.UNKNOWN
+        return TaxStatus.PAID
     if any(charge.due_on is not None and charge.due_on < today for charge in owed_charges):
         return TaxStatus.PAST_DUE
     latest = max(year.tax_year for year in parcel.years) if parcel.years else None
@@ -211,13 +232,21 @@ def tax_status(parcel: TaxParcel, today: date) -> TaxStatus:
 
 
 def total_balance(parcel: TaxParcel) -> Decimal | None:
+    """The sum of every balance, or None when it wouldn't be the whole amount owed.
+
+    That is when a balance is unknown, and when credits on some lines cancel out
+    what others owe, since a credit isn't known to apply to another charge."""
+    if unknown_balances(parcel):
+        return None
     balances = [year.balance for year in parcel.years if year.balance is not None] + [
         charge.balance for charge in parcel.other_charges if charge.balance is not None
     ]
     if not balances:
         return None
     total = sum(balances, Decimal(0))
-    if total == 0 and not parcel.confirms_nothing_owed:
+    if total <= 0 and (
+        not parcel.confirms_nothing_owed or any(balance > 0 for balance in balances)
+    ):
         return None
     return total
 
@@ -225,9 +254,13 @@ def total_balance(parcel: TaxParcel) -> Decimal | None:
 def balances_by_due_date(parcel: TaxParcel, today: date) -> tuple[Decimal | None, Decimal | None]:
     """What is owed past its due date, and what is owed but not yet due.
 
-    Both are None unless every amount owed has a due date: a year's balance
-    with no installments can't be placed on either side.
+    Both are None unless every amount owed has a due date and the two add up to
+    the total: a year's balance with no installments can't be placed on either
+    side, and neither can an unknown balance or a credit.
     """
+    total = total_balance(parcel)
+    if total is None:
+        return None, None
     owed: list[tuple[date | None, Decimal]] = []
     for year in parcel.years:
         if (year.balance or 0) <= 0:
@@ -243,10 +276,9 @@ def balances_by_due_date(parcel: TaxParcel, today: date) -> tuple[Decimal | None
         if (charge.balance or 0) > 0
     )
     if not owed:
-        nothing = total_balance(parcel)
-        return (nothing, nothing) if nothing is not None else (None, None)
+        return (total, total) if total == 0 else (None, None)
     if any(due_on is None for due_on, _ in owed):
         return None, None
     past_due = sum((amount for due_on, amount in owed if due_on and due_on < today), Decimal(0))
     upcoming = sum((amount for due_on, amount in owed if due_on and due_on >= today), Decimal(0))
-    return past_due, upcoming
+    return (past_due, upcoming) if past_due + upcoming == total else (None, None)

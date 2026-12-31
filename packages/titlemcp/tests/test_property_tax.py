@@ -139,6 +139,39 @@ class UnconfirmedZeroTests(unittest.TestCase):
         self.assertIs(tax_status(parcel, TODAY), TaxStatus.DUE)
         self.assertEqual(total_balance(parcel), Decimal("1000.00"))
 
+    def test_one_unknown_balance_leaves_no_total_and_is_never_paid(self) -> None:
+        unknown_year = _year(2025).model_copy(update={"balance": None})
+        for parcel in (
+            _parcel(_year(2026), unknown_year, confirms_nothing_owed=True),
+            _parcel(
+                _year(2026),
+                other_charges=[TaxCharge(label="Sidewalk")],
+                confirms_nothing_owed=True,
+            ),
+        ):
+            self.assertIs(tax_status(parcel, TODAY), TaxStatus.UNKNOWN)
+            self.assertIsNone(total_balance(parcel))
+            self.assertEqual(balances_by_due_date(parcel, TODAY), (None, None))
+
+    def test_what_is_known_to_be_owed_counts_beside_an_unknown_balance(self) -> None:
+        late = TaxInstallment(label="1", due_on=date(2026, 7, 1), balance=Decimal("50.00"))
+        year = _year(2026).model_copy(
+            update={"balance": None, "installments": [late, TaxInstallment(label="2")]}
+        )
+
+        self.assertIs(tax_status(_parcel(year), TODAY), TaxStatus.PAST_DUE)
+        self.assertIsNone(total_balance(_parcel(year)))
+
+    def test_a_credit_does_not_cancel_what_another_line_owes(self) -> None:
+        parcel = _parcel(
+            _year(2026, balance="100.00"),
+            other_charges=[TaxCharge(label="Credit", balance=Decimal("-100.00"))],
+            confirms_nothing_owed=True,
+        )
+
+        self.assertIs(tax_status(parcel, TODAY), TaxStatus.DUE)
+        self.assertIsNone(total_balance(parcel))
+
     def test_a_confirmed_zero_is_paid(self) -> None:
         parcel = _parcel(_year(2026))
 
